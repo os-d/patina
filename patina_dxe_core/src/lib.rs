@@ -196,9 +196,13 @@ pub trait MemoryInfo {
     /// This should only be used as a workaround in environments where address width bugs exist in uncontrollable
     /// dependent software. For example, when booting to an OS that erroneously stores UEFI allocated addresses
     /// greater than 32-bits in a 32-bit variable.
-    #[inline(always)]
     fn prioritize_32_bit_memory() -> bool {
         false
+    }
+
+    /// Returns whether Page Guard and Pool Guard are enabled by the platform. This defaults to false.
+    fn page_and_pool_guard_enabled() -> (bool, bool) {
+        (true, true)
     }
 }
 

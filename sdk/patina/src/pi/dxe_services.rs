@@ -298,6 +298,8 @@ pub struct MemorySpaceDescriptor {
     ///
     /// If this field is NULL, then the memory resource is not associated with a device that is described by a device handle.
     pub device_handle: Handle,
+    /// Internal flags to track state for this descriptor
+    pub flags: u64,
 }
 
 impl MemorySpaceDescriptor {
@@ -440,6 +442,7 @@ impl Default for MemorySpaceDescriptor {
             memory_type: GcdMemoryType::default(),
             image_handle: 0 as Handle,
             device_handle: 0 as Handle,
+            flags: 0,
         }
     }
 }
@@ -452,6 +455,7 @@ impl Default for IoSpaceDescriptor {
             io_type: GcdIoType::default(),
             image_handle: 0 as Handle,
             device_handle: 0 as Handle,
+            flags: 0,
         }
     }
 }
