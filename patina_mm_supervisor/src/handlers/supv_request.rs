@@ -14,6 +14,7 @@ mod fetch_policy;
 pub(crate) mod unblock_memory;
 mod version_info;
 
+use core::ptr::NonNull;
 use patina::standard::efi;
 
 use patina::management_mode::protocol::mm_supervisor_request::{
@@ -35,7 +36,11 @@ use patina::management_mode::protocol::mm_supervisor_request::{
 /// `comm_buffer` must be null or point to `*comm_buffer_size` bytes that are readable and
 /// writable for the duration of the call.
 pub(crate) unsafe fn mm_supv_request_handler(comm_buffer: *mut u8, comm_buffer_size: &mut usize) -> efi::Status {
-    if comm_buffer.is_null() || *comm_buffer_size < MmSupervisorRequestHeader::SIZE {
+    let Some(comm_buffer) = NonNull::new(comm_buffer) else {
+        log::error!("MmSupvRequestHandler: communication buffer is null");
+        return efi::Status::INVALID_PARAMETER;
+    };
+    if *comm_buffer_size < MmSupervisorRequestHeader::SIZE {
         log::error!(
             "MmSupvRequestHandler: buffer too small ({} bytes, need at least {})",
             *comm_buffer_size,
@@ -46,7 +51,7 @@ pub(crate) unsafe fn mm_supv_request_handler(comm_buffer: *mut u8, comm_buffer_s
 
     // SAFETY: the buffer is non-null and holds a complete header (checked above), and
     // `read_unaligned` has no alignment requirement.
-    let header = unsafe { comm_buffer.cast::<MmSupervisorRequestHeader>().read_unaligned() };
+    let header = unsafe { comm_buffer.cast::<MmSupervisorRequestHeader>().as_ptr().read_unaligned() };
 
     if header.signature != SIGNATURE {
         log::error!("MmSupvRequestHandler: invalid signature 0x{:08X}, expected 0x{:08X}", header.signature, SIGNATURE);
@@ -98,13 +103,13 @@ pub(crate) unsafe fn mm_supv_request_handler(comm_buffer: *mut u8, comm_buffer_s
 ///
 /// `comm_buffer` must point to at least `MmSupervisorRequestHeader::SIZE` readable and writable
 /// bytes.
-unsafe fn write_request_result(comm_buffer: *mut u8, status: efi::Status) {
+unsafe fn write_request_result(comm_buffer: NonNull<u8>, status: efi::Status) {
     // SAFETY: the caller guarantees a readable and writable header, and unaligned accesses have
     // no alignment requirement.
     unsafe {
-        let mut header = comm_buffer.cast::<MmSupervisorRequestHeader>().read_unaligned();
+        let mut header = comm_buffer.cast::<MmSupervisorRequestHeader>().as_ptr().read_unaligned();
         header.result = status.as_usize() as u64;
-        comm_buffer.cast::<MmSupervisorRequestHeader>().write_unaligned(header);
+        comm_buffer.cast::<MmSupervisorRequestHeader>().as_ptr().write_unaligned(header);
     }
 }
 

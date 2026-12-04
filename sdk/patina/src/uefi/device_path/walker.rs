@@ -32,7 +32,7 @@ const DEVICE_PATH_NODE_MIN_LENGTH: usize = core::mem::size_of::<Protocol>();
 ///
 /// ## SAFETY
 ///
-/// `device_path` input must be a valid pointer (i.e. not null) that points to
+/// `device_path` input must point to readable memory containing
 /// a well-formed device path that conforms to UEFI spec 2.11 section 10.
 ///
 /// ## Examples
@@ -65,22 +65,18 @@ const DEVICE_PATH_NODE_MIN_LENGTH: usize = core::mem::size_of::<Protocol>();
 ///   0x4,  //length[0]
 ///   0x00, //length[1]
 /// ];
-/// let device_path_ptr = device_path_bytes.as_ptr() as *const efi::protocols::device_path::Protocol;
+/// let device_path_ptr = core::ptr::NonNull::from_ref(device_path_bytes.as_slice()).cast::<efi::protocols::device_path::Protocol>();
 /// let (nodes, length) = device_path_node_count(device_path_ptr).unwrap();
 /// assert_eq!(nodes, 4);
 /// assert_eq!(length, device_path_bytes.len());
 /// ```
 ///
 pub fn device_path_node_count(
-    device_path: *const efi::protocols::device_path::Protocol,
+    device_path: NonNull<efi::protocols::device_path::Protocol>,
 ) -> Result<(usize, usize), efi::Status> {
     let mut node_count = 0;
     let mut dev_path_size: usize = 0;
-    let mut current_node_ptr = device_path;
-    if current_node_ptr.is_null() {
-        debug_assert!(!current_node_ptr.is_null());
-        return Err(efi::Status::INVALID_PARAMETER);
-    }
+    let mut current_node_ptr = device_path.as_ptr();
     loop {
         // SAFETY: caller must guarantee that device_path is a valid pointer to
         // a well-formed device path as described in the function documentation above.
@@ -105,7 +101,7 @@ pub fn device_path_node_count(
 
 /// Copies the device path from the given pointer into a Boxed [u8] slice.
 pub fn copy_device_path_to_boxed_slice(
-    device_path: *const efi::protocols::device_path::Protocol,
+    device_path: NonNull<efi::protocols::device_path::Protocol>,
 ) -> Result<Box<[u8]>, efi::Status> {
     let dp_slice = device_path_as_slice(device_path)?;
     Ok(dp_slice.to_vec().into_boxed_slice())
@@ -113,12 +109,12 @@ pub fn copy_device_path_to_boxed_slice(
 
 /// Returns the `device_path` as a byte slice.
 pub fn device_path_as_slice(
-    device_path: *const efi::protocols::device_path::Protocol,
+    device_path: NonNull<efi::protocols::device_path::Protocol>,
 ) -> Result<&'static [u8], efi::Status> {
     let (_, byte_count) = device_path_node_count(device_path)?;
     // SAFETY: Caller must ensure that device_path is valid, that device_path
     // will remain valid for lifetime of slice and that byte_count is valid
-    unsafe { Ok(from_raw_parts(device_path.cast::<u8>(), byte_count)) }
+    unsafe { Ok(from_raw_parts(device_path.cast::<u8>().as_ptr(), byte_count)) }
 }
 
 /// Computes the remaining device path and the number of nodes in common for two device paths.
@@ -212,7 +208,7 @@ pub fn device_path_as_slice(
 /// assert!(result.is_some());
 /// let (remaining, matching_nodes) = result.unwrap();
 /// // the remaining device path of b after going past the prefix in a should start at the size of a in bytes minus the size of the end node.
-/// let a_path_length = device_path_node_count(device_path_a.as_ptr()).unwrap();
+/// let a_path_length = device_path_node_count(device_path_a).unwrap();
 /// let offset = a_path_length.1 - size_of::<efi::protocols::device_path::End>();
 /// let offset = offset.try_into().unwrap();
 /// let expected_ptr =
@@ -224,7 +220,7 @@ pub fn device_path_as_slice(
 /// let result = unsafe { remaining_device_path(device_path_b, device_path_b) };
 /// assert!(result.is_some());
 /// let (remaining, matching_nodes) = result.unwrap();
-/// let b_path_length = device_path_node_count(device_path_b.as_ptr()).unwrap();
+/// let b_path_length = device_path_node_count(device_path_b).unwrap();
 /// let offset = b_path_length.1 - size_of::<efi::protocols::device_path::End>();
 /// let offset = offset.try_into().unwrap();
 /// let expected_ptr =
@@ -300,8 +296,8 @@ pub unsafe fn is_device_path_end(device_path: *const efi::protocols::device_path
 
 /// Produces a new byte vector that is the concatenation of `a` and `b`
 pub fn concat_device_path_to_boxed_slice(
-    a: *const efi::protocols::device_path::Protocol,
-    b: *const efi::protocols::device_path::Protocol,
+    a: NonNull<efi::protocols::device_path::Protocol>,
+    b: NonNull<efi::protocols::device_path::Protocol>,
 ) -> Result<Box<[u8]>, efi::Status> {
     let a_slice = device_path_as_slice(a)?;
     let b_slice = device_path_as_slice(b)?;
@@ -625,7 +621,8 @@ mod tests {
             0x4,  //length[0]
             0x00, //length[1]
         ];
-        let device_path_ptr = device_path_bytes.as_ptr().cast::<efi::protocols::device_path::Protocol>();
+        let device_path_ptr =
+            NonNull::from_ref(device_path_bytes.as_slice()).cast::<efi::protocols::device_path::Protocol>();
         let (nodes, length) = device_path_node_count(device_path_ptr).unwrap();
         assert_eq!(nodes, 4);
         assert_eq!(length, device_path_bytes.len());
@@ -640,7 +637,8 @@ mod tests {
             0x2, //length[0] invalid: smaller than the node header
             0x0, //length[1]
         ];
-        let device_path_ptr = device_path_bytes.as_ptr().cast::<efi::protocols::device_path::Protocol>();
+        let device_path_ptr =
+            NonNull::from_ref(device_path_bytes.as_slice()).cast::<efi::protocols::device_path::Protocol>();
         assert_eq!(device_path_node_count(device_path_ptr), Err(efi::Status::INVALID_PARAMETER));
     }
 
@@ -684,9 +682,10 @@ mod tests {
             0x0, //length[0] invalid zero length
             0x0, //length[1]
         ];
-        let device_path_ptr = device_path_bytes.as_ptr().cast::<efi::protocols::device_path::Protocol>();
+        let device_path_ptr =
+            NonNull::from_ref(device_path_bytes.as_slice()).cast::<efi::protocols::device_path::Protocol>();
         // SAFETY: device_path_ptr is a valid pointer to a test byte array.
-        let mut device_path_walker = unsafe { DevicePathWalker::new(device_path_ptr) };
+        let mut device_path_walker = unsafe { DevicePathWalker::new(device_path_ptr.as_ptr()) };
         assert_eq!(device_path_walker.next(), None);
     }
 
@@ -763,7 +762,7 @@ mod tests {
         assert!(result.is_some());
         let (remaining, matching_nodes) = result.unwrap();
         // the remaining device path of b after going past the prefix in a should start at the size of a in bytes minus the size of the end node.
-        let a_path_length = device_path_node_count(device_path_a.as_ptr()).unwrap();
+        let a_path_length = device_path_node_count(device_path_a).unwrap();
         let offset = a_path_length.1 - size_of::<efi::protocols::device_path::End>();
         let offset = offset.try_into().unwrap();
         // SAFETY: device_path_b_bytes is a valid byte array and the bounds were checked for offset
@@ -777,7 +776,7 @@ mod tests {
         let result = unsafe { remaining_device_path(device_path_b, device_path_b) };
         assert!(result.is_some());
         let (remaining, matching_nodes) = result.unwrap();
-        let b_path_length = device_path_node_count(device_path_b.as_ptr()).unwrap();
+        let b_path_length = device_path_node_count(device_path_b).unwrap();
         let offset = b_path_length.1 - size_of::<efi::protocols::device_path::End>();
         let offset = offset.try_into().unwrap();
         // SAFETY: device_path_b_bytes is a valid byte array and the bounds were checked for offset
@@ -824,10 +823,11 @@ mod tests {
             0x4,  //length[0]
             0x00, //length[1]
         ];
-        let device_path_ptr = device_path_bytes.as_ptr().cast::<efi::protocols::device_path::Protocol>();
+        let device_path_ptr =
+            NonNull::from_ref(device_path_bytes.as_slice()).cast::<efi::protocols::device_path::Protocol>();
 
         // SAFETY: device_path_ptr is a valid pointer to a well-formed device path from a byte array for test code
-        let mut device_path_walker = unsafe { DevicePathWalker::new(device_path_ptr) };
+        let mut device_path_walker = unsafe { DevicePathWalker::new(device_path_ptr.as_ptr()) };
 
         let node = device_path_walker.next().unwrap();
         assert_eq!(node.header.r#type, TYPE_HARDWARE);
@@ -879,9 +879,10 @@ mod tests {
             0x4,  //length[0]
             0x00, //length[1]
         ];
-        let device_path_ptr = device_path_bytes.as_ptr().cast::<efi::protocols::device_path::Protocol>();
+        let device_path_ptr =
+            NonNull::from_ref(device_path_bytes.as_slice()).cast::<efi::protocols::device_path::Protocol>();
         // SAFETY: device_path_ptr is a valid pointer to a well-formed device path from a byte array for test code
-        let device_path_walker = unsafe { DevicePathWalker::new(device_path_ptr) };
+        let device_path_walker = unsafe { DevicePathWalker::new(device_path_ptr.as_ptr()) };
 
         let nodes: Vec<GenericDevicePathNode> = device_path_walker.collect();
 
@@ -921,7 +922,8 @@ mod tests {
             0x4,  //length[0]
             0x00, //length[1]
         ];
-        let device_path_ptr = device_path_bytes.as_ptr().cast::<efi::protocols::device_path::Protocol>();
+        let device_path_ptr =
+            NonNull::from_ref(device_path_bytes.as_slice()).cast::<efi::protocols::device_path::Protocol>();
         let boxed_device_path = copy_device_path_to_boxed_slice(device_path_ptr);
 
         assert_eq!(boxed_device_path.unwrap().to_vec(), device_path_bytes.to_vec());
@@ -953,9 +955,10 @@ mod tests {
             0x4,  //length[0]
             0x00, //length[1]
         ];
-        let device_path_ptr = device_path_bytes.as_ptr().cast::<efi::protocols::device_path::Protocol>();
+        let device_path_ptr =
+            NonNull::from_ref(device_path_bytes.as_slice()).cast::<efi::protocols::device_path::Protocol>();
         // SAFETY: device_path_ptr is a valid pointer to a well-formed device path from a byte array for test code
-        let device_path_walker = unsafe { DevicePathWalker::new(device_path_ptr) };
+        let device_path_walker = unsafe { DevicePathWalker::new(device_path_ptr.as_ptr()) };
         let string: String = device_path_walker.into();
 
         assert_eq!(string, "Pci: 0x00,0x1c/Acpi: 0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07/");

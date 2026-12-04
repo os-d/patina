@@ -29,6 +29,7 @@ use crate::{
     memory::page_ownership::PageOwnership,
     policy::{AccessType, Instruction, IoWidth},
 };
+use core::num::NonZeroUsize;
 
 use super::{
     SyscallResult,
@@ -344,12 +345,12 @@ impl<O: SyscallOps> SyscallDispatcher<O> {
             return Err(Status::UNSUPPORTED);
         }
 
-        if page_count == 0 {
-            log::error!("ALLOC_PAGE: Zero page count");
+        let Some(page_count) = usize::try_from(page_count).ok().and_then(NonZeroUsize::new) else {
+            log::error!("ALLOC_PAGE: Zero or unrepresentable page count");
             return Err(Status::INVALID_PARAMETER);
-        }
+        };
 
-        match self.ops.allocate_user_pages(page_count as usize) {
+        match self.ops.allocate_user_pages(page_count) {
             Ok(addr) => {
                 log::trace!("ALLOC_PAGE: Allocated {page_count} page(s) at 0x{addr:x}");
                 Ok(addr)
@@ -378,6 +379,10 @@ impl<O: SyscallOps> SyscallDispatcher<O> {
             log::error!("FREE_PAGE: Address 0x{addr:x} is not page-aligned");
             return Err(Status::INVALID_PARAMETER);
         }
+        let Some(page_count) = usize::try_from(page_count).ok().and_then(NonZeroUsize::new) else {
+            log::error!("FREE_PAGE: Zero or unrepresentable page count");
+            return Err(Status::INVALID_PARAMETER);
+        };
 
         match self.ops.allocation_type(addr) {
             Some(crate::memory::AllocationType::User) => {}
@@ -410,7 +415,7 @@ impl<O: SyscallOps> SyscallDispatcher<O> {
         }
 
         // The checked free fails if any page in the range is not a User allocation.
-        match self.ops.free_user_pages(addr, page_count as usize) {
+        match self.ops.free_user_pages(addr, page_count) {
             Ok(()) => {
                 log::trace!("FREE_PAGE: Freed {range}");
                 Ok(0)
@@ -740,13 +745,13 @@ mod tests {
             self.is_bsp
         }
 
-        fn allocate_user_pages(&self, page_count: usize) -> MmSupervisorResult<u64> {
-            self.record(Effect::AllocateUserPages(page_count));
+        fn allocate_user_pages(&self, page_count: NonZeroUsize) -> MmSupervisorResult<u64> {
+            self.record(Effect::AllocateUserPages(page_count.get()));
             self.allocate_result
         }
 
-        fn free_user_pages(&self, addr: u64, page_count: usize) -> MmSupervisorResult<()> {
-            self.record(Effect::FreeUserPages(addr, page_count));
+        fn free_user_pages(&self, addr: u64, page_count: NonZeroUsize) -> MmSupervisorResult<()> {
+            self.record(Effect::FreeUserPages(addr, page_count.get()));
             self.free_result
         }
 

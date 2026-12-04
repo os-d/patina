@@ -1051,7 +1051,11 @@ unsafe extern "efiapi" fn locate_handle_buffer(
                 Ok(Some(handle)) => handle,
                 result => {
                     // SAFETY: We just allocated this and maintain control of it
-                    if let Err(err) = unsafe { crate::allocator::core_free_pool(allocation) } {
+                    if let Err(err) = unsafe {
+                        crate::allocator::core_free_pool(
+                            core::ptr::NonNull::new(allocation).expect("pool allocation is non-null"),
+                        )
+                    } {
                         return err.into();
                     }
                     return match result {
@@ -2058,7 +2062,7 @@ mod tests {
                 assert!(info.controller_handle.is_null());
                 assert_eq!(info.attributes, OPEN_PROTOCOL_GET);
                 assert_eq!(info.open_count, 2);
-                crate::allocator::core_free_pool(entries.cast()).unwrap();
+                crate::allocator::core_free_pool(core::ptr::NonNull::new(entries.cast()).unwrap()).unwrap();
                 assert_eq!(protocols_per_handle(handle, &raw mut guids, &raw mut count), efi::Status::SUCCESS);
                 assert_eq!(count, 2);
                 let snapshot: Vec<_> = slice::from_raw_parts(guids, count).iter().map(|guid| **guid).collect();
@@ -2066,7 +2070,7 @@ mod tests {
                 assert!(snapshot.contains(&OTHER_GUID));
                 core_uninstall_protocol_interface(handle, OTHER_GUID, core::ptr::null_mut()).unwrap();
                 assert!(slice::from_raw_parts(guids, count).iter().any(|guid| **guid == OTHER_GUID));
-                crate::allocator::core_free_pool(guids.cast()).unwrap();
+                crate::allocator::core_free_pool(core::ptr::NonNull::new(guids.cast()).unwrap()).unwrap();
                 assert_eq!(
                     close_protocol(handle, &raw mut protocol, agent, core::ptr::null_mut()),
                     efi::Status::SUCCESS
@@ -2119,7 +2123,7 @@ mod tests {
                 );
                 assert_eq!(count, 1);
                 assert_eq!(*buffer, expected);
-                crate::allocator::core_free_pool(buffer.cast()).unwrap();
+                crate::allocator::core_free_pool(core::ptr::NonNull::new(buffer.cast()).unwrap()).unwrap();
                 assert_eq!(
                     locate_handle_buffer(
                         efi::BY_REGISTER_NOTIFY,
@@ -2166,7 +2170,7 @@ mod tests {
                     assert!(handles.contains(&expected));
                     assert_eq!(handles.contains(&unrelated), search == efi::ALL_HANDLES);
                     assert_eq!(count, if search == efi::ALL_HANDLES { 2 } else { 1 });
-                    crate::allocator::core_free_pool(buffer.cast()).unwrap();
+                    crate::allocator::core_free_pool(core::ptr::NonNull::new(buffer.cast()).unwrap()).unwrap();
                 }
                 let registration = PROTOCOL_DB.register_protocol_notify(TEST_GUID, core::ptr::null_mut()).unwrap();
                 assert_eq!(
@@ -2181,7 +2185,7 @@ mod tests {
                 );
                 assert_eq!(count, 1);
                 assert_eq!(*buffer, expected);
-                crate::allocator::core_free_pool(buffer.cast()).unwrap();
+                crate::allocator::core_free_pool(core::ptr::NonNull::new(buffer.cast()).unwrap()).unwrap();
                 assert_eq!(
                     locate_handle_buffer(
                         efi::BY_REGISTER_NOTIFY,

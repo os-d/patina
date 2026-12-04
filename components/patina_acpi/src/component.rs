@@ -12,6 +12,7 @@ use crate::{
     service::{AcpiProvider, AcpiTableManager},
 };
 use alloc::vec::Vec;
+use core::num::NonZeroUsize;
 
 use core::mem;
 
@@ -167,7 +168,7 @@ impl AcpiComponent {
             .get()
             .ok_or(EfiError::NotStarted)?
             .allocate_pages(
-                uefi_size_to_pages!(rsdp_size),
+                NonZeroUsize::new(uefi_size_to_pages!(rsdp_size)).expect("RSDP is nonempty"),
                 patina::component::service::memory::AllocationOptions::new()
                     .with_memory_type(EfiMemoryType::ACPIReclaimMemory),
             )

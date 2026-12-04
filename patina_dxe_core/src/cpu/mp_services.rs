@@ -122,17 +122,22 @@ impl MpServicesComponent {
         let stack_pages = uefi_size_to_pages!(ApContext::STACK_SIZE);
         let total_stack_pages = stack_pages + 1; // +1 for the guard page.
         for context in contexts.iter_mut() {
-            let stack_allocation = mm.allocate_pages(total_stack_pages, AllocationOptions::new()).map_err(|e| {
-                log::error!("Failed to allocate AP stack: {e:?}");
-                EfiError::OutOfResources
-            })?;
+            let stack_allocation = mm
+                .allocate_pages(
+                    NonZeroUsize::new(total_stack_pages).expect("AP stacks include a guard page"),
+                    AllocationOptions::new(),
+                )
+                .map_err(|e| {
+                    log::error!("Failed to allocate AP stack: {e:?}");
+                    EfiError::OutOfResources
+                })?;
 
             let stack_base = stack_allocation.into_raw_ptr::<u8>().ok_or(EfiError::OutOfResources)? as usize;
 
             // SAFETY: The first page belongs to this AP stack allocation and is
             // intentionally made inaccessible as its stack-overflow guard.
             unsafe {
-                mm.set_page_attributes(stack_base, 1, AccessType::NoAccess, None).map_err(|e| {
+                mm.set_page_attributes(stack_base, NonZeroUsize::MIN, AccessType::NoAccess, None).map_err(|e| {
                     log::error!("Failed to set AP stack guard page attributes: {e:?}");
                     EfiError::DeviceError
                 })?;
@@ -307,8 +312,8 @@ mod tests {
         }
     }
 
-    fn page_allocation(page_count: usize) -> PageAllocation {
-        let layout = Layout::from_size_align(uefi_pages_to_size!(page_count), patina::UEFI_PAGE_SIZE)
+    fn page_allocation(page_count: NonZeroUsize) -> PageAllocation {
+        let layout = Layout::from_size_align(uefi_pages_to_size!(page_count.get()), patina::UEFI_PAGE_SIZE)
             .expect("page allocation layout should be valid");
         // SAFETY: The layout is non-zero and page-aligned. The allocation is intentionally
         // leaked because production AP stacks also remain allocated for the boot lifetime.
@@ -316,7 +321,7 @@ mod tests {
         assert!(!allocation.is_null());
         let owner = Box::leak(Box::new(MockMemoryManager::new()));
         // SAFETY: `allocation` identifies `page_count` writable, page-aligned pages.
-        unsafe { PageAllocation::new(allocation.expose_provenance(), page_count, owner) }
+        unsafe { PageAllocation::new(core::ptr::NonNull::new(allocation).unwrap(), page_count, owner) }
             .expect("test page allocation should be valid")
     }
 
@@ -570,14 +575,14 @@ mod tests {
         memory
             .expect_allocate_pages()
             .times(2)
-            .withf(move |page_count, _| *page_count == expected_pages)
+            .withf(move |page_count, _| page_count.get() == expected_pages)
             .returning(|page_count, _| Ok(page_allocation(page_count)));
         memory
             .expect_set_page_attributes()
             .times(2)
             .withf(|address, page_count, access, caching| {
                 address.is_multiple_of(patina::UEFI_PAGE_SIZE)
-                    && *page_count == 1
+                    && page_count.get() == 1
                     && *access == AccessType::NoAccess
                     && caching.is_none()
             })

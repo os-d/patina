@@ -1098,10 +1098,24 @@ mod tests {
             let mock_table = Rc::new(RefCell::new(MockPageTable::new()));
             GCD.add_test_page_table(Box::new(MockPageTableWrapper::new(mock_table)));
 
-            allocator::core_allocate_pages(efi::ALLOCATE_ANY_PAGES, efi::BOOT_SERVICES_CODE, 4, 0, None).unwrap();
+            allocator::core_allocate_pages(
+                efi::ALLOCATE_ANY_PAGES,
+                efi::BOOT_SERVICES_CODE,
+                core::num::NonZeroUsize::new(4).unwrap(),
+                0,
+                None,
+            )
+            .unwrap();
             allocator::core_allocate_pool(efi::LOADER_CODE, 2 * UEFI_PAGE_SIZE).unwrap();
             allocator::core_allocate_pool(efi::LOADER_DATA, 2 * UEFI_PAGE_SIZE).unwrap();
-            allocator::core_allocate_pages(efi::ALLOCATE_ANY_PAGES, efi::BOOT_SERVICES_DATA, 4, 0, None).unwrap();
+            allocator::core_allocate_pages(
+                efi::ALLOCATE_ANY_PAGES,
+                efi::BOOT_SERVICES_DATA,
+                core::num::NonZeroUsize::new(4).unwrap(),
+                0,
+                None,
+            )
+            .unwrap();
 
             let mut loader_ranges = allocator::get_memory_ranges_for_memory_type(efi::LOADER_CODE).unwrap();
             loader_ranges.extend(allocator::get_memory_ranges_for_memory_type(efi::LOADER_DATA).unwrap());
@@ -1189,10 +1203,22 @@ mod tests {
 
             allocator::core_allocate_pool(efi::LOADER_CODE, 2 * UEFI_PAGE_SIZE).unwrap();
             allocator::core_allocate_pool(efi::LOADER_DATA, 2 * UEFI_PAGE_SIZE).unwrap();
-            let first_image =
-                allocator::core_allocate_pages(efi::ALLOCATE_ANY_PAGES, efi::BOOT_SERVICES_CODE, 2, 0, None).unwrap();
-            let second_image =
-                allocator::core_allocate_pages(efi::ALLOCATE_ANY_PAGES, efi::BOOT_SERVICES_DATA, 2, 0, None).unwrap();
+            let first_image = allocator::core_allocate_pages(
+                efi::ALLOCATE_ANY_PAGES,
+                efi::BOOT_SERVICES_CODE,
+                core::num::NonZeroUsize::new(2).unwrap(),
+                0,
+                None,
+            )
+            .unwrap();
+            let second_image = allocator::core_allocate_pages(
+                efi::ALLOCATE_ANY_PAGES,
+                efi::BOOT_SERVICES_DATA,
+                core::num::NonZeroUsize::new(2).unwrap(),
+                0,
+                None,
+            )
+            .unwrap();
             let mut loader_ranges = allocator::get_memory_ranges_for_memory_type(efi::LOADER_CODE).unwrap();
             loader_ranges.extend(allocator::get_memory_ranges_for_memory_type(efi::LOADER_DATA).unwrap());
             assert!(!loader_ranges.is_empty());
@@ -1304,12 +1330,22 @@ mod tests {
             assert_eq!(policy.memory_allocation_default_attributes.get(), efi::MEMORY_XP);
 
             // allocate some loader code/data memory to test later
-            let _loader_code_mem =
-                allocator::core_allocate_pages(efi::ALLOCATE_ANY_PAGES, efi::LOADER_CODE, 2, 0, None)
-                    .expect("Failed to allocate loader code memory");
-            let _loader_data_mem =
-                allocator::core_allocate_pages(efi::ALLOCATE_ANY_PAGES, efi::LOADER_DATA, 2, 0, None)
-                    .expect("Failed to allocate loader data memory");
+            let _loader_code_mem = allocator::core_allocate_pages(
+                efi::ALLOCATE_ANY_PAGES,
+                efi::LOADER_CODE,
+                core::num::NonZeroUsize::new(2).unwrap(),
+                0,
+                None,
+            )
+            .expect("Failed to allocate loader code memory");
+            let _loader_data_mem = allocator::core_allocate_pages(
+                efi::ALLOCATE_ANY_PAGES,
+                efi::LOADER_DATA,
+                core::num::NonZeroUsize::new(2).unwrap(),
+                0,
+                None,
+            )
+            .expect("Failed to allocate loader data memory");
 
             // loader code/data should be XP by default
             let loader_code_ranges =
@@ -1331,9 +1367,14 @@ mod tests {
                 }
             }
 
-            let image_base_page =
-                allocator::core_allocate_pages(efi::ALLOCATE_ANY_PAGES, efi::BOOT_SERVICES_DATA, 4, 0, None)
-                    .expect("Failed to allocate loader code memory");
+            let image_base_page = allocator::core_allocate_pages(
+                efi::ALLOCATE_ANY_PAGES,
+                efi::BOOT_SERVICES_DATA,
+                core::num::NonZeroUsize::new(4).unwrap(),
+                0,
+                None,
+            )
+            .expect("Failed to allocate loader code memory");
             let image_num_pages = 4;
             let filename = "legacy_app.efi";
 

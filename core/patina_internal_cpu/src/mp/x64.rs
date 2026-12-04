@@ -358,7 +358,7 @@ impl MpDispatcher for MpSupport {
     ) -> Result<Self, EfiError> {
         let bootstrap_allocation = memory_manager
             .allocate_pages(
-                ap_bootstrap::PAGE_COUNT,
+                NonZeroUsize::new(ap_bootstrap::PAGE_COUNT).expect("AP bootstrap includes code"),
                 AllocationOptions::new().with_strategy(PageAllocationStrategy::MaxAddress(ap_bootstrap::MAX_ADDRESS)),
             )
             .map_err(|e| {
@@ -372,17 +372,17 @@ impl MpDispatcher for MpSupport {
         let startup_vector = ap_bootstrap::startup_vector(bootstrap_base as usize, bootstrap_page.len())?;
         // SAFETY: The complete range is the bootstrap allocation initialized above.
         unsafe {
-            memory_manager.set_page_attributes(bootstrap_base as usize, 1, AccessType::ReadExecute, None).map_err(
-                |e| {
+            memory_manager
+                .set_page_attributes(bootstrap_base as usize, NonZeroUsize::MIN, AccessType::ReadExecute, None)
+                .map_err(|e| {
                     log::error!("Failed to make the AP bootstrap executable: {e:?}");
                     EfiError::DeviceError
-                },
-            )?;
+                })?;
         }
 
         let park_allocation = memory_manager
             .allocate_pages(
-                park::PAGE_COUNT,
+                NonZeroUsize::new(park::PAGE_COUNT).expect("AP park allocation includes code"),
                 AllocationOptions::new()
                     .with_alignment(park::ALIGNMENT)
                     .with_memory_type(EfiMemoryType::ReservedMemoryType),
@@ -397,7 +397,12 @@ impl MpDispatcher for MpSupport {
         // SAFETY: The complete range is the reserved park allocation initialized above.
         unsafe {
             memory_manager
-                .set_page_attributes(park_base as usize, park::PAGE_COUNT, AccessType::ReadOnly, None)
+                .set_page_attributes(
+                    park_base as usize,
+                    NonZeroUsize::new(park::PAGE_COUNT).expect("AP park allocation includes code"),
+                    AccessType::ReadOnly,
+                    None,
+                )
                 .map_err(|e| {
                     log::error!("Failed to make AP park state read-only: {e:?}");
                     EfiError::DeviceError
@@ -405,7 +410,7 @@ impl MpDispatcher for MpSupport {
             memory_manager
                 .set_page_attributes(
                     park_base as usize + uefi_pages_to_size!(park::CODE_PAGE_INDEX),
-                    1,
+                    NonZeroUsize::MIN,
                     AccessType::ReadExecute,
                     None,
                 )

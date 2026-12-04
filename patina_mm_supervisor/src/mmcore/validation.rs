@@ -19,6 +19,8 @@
 use core::arch::x86_64::__cpuid;
 use core::fmt;
 use core::mem::size_of;
+#[cfg(test)]
+use core::num::NonZeroUsize;
 
 use patina::{MemoryRange, UEFI_PAGE_SIZE};
 use patina_paging::{MemoryAttributes, PageTable, PtError};
@@ -1205,7 +1207,10 @@ mod tests {
 
     /// Allocates `pages` pages of the test MMRAM.
     fn allocate(pages: usize) -> u64 {
-        security_state().page_allocator().allocate_pages(pages).expect("pages in the test MMRAM")
+        security_state()
+            .page_allocator()
+            .allocate_pages(NonZeroUsize::new(pages).unwrap())
+            .expect("pages in the test MMRAM")
     }
 
     /// Writes `value` at `address`, which must be a live allocation large enough to hold it.

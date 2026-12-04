@@ -17,6 +17,7 @@ use core::{
     ffi::c_void,
     fmt::Debug,
     mem,
+    num::NonZeroUsize,
     ops::Range,
     ptr::NonNull,
     slice::{self, from_raw_parts_mut},
@@ -162,7 +163,7 @@ pub trait PageAllocator {
     fn allocate_pages(
         &self,
         allocation_strategy: AllocationStrategy,
-        pages: usize,
+        pages: NonZeroUsize,
         alignment: usize,
     ) -> Result<NonNull<[u8]>, EfiError>;
 
@@ -170,7 +171,7 @@ pub trait PageAllocator {
     ///
     /// ## Safety
     /// Caller must ensure the address corresponds to a valid block allocated with [`Self::allocate_pages`].
-    unsafe fn free_pages(&self, address: usize, pages: usize) -> Result<(), EfiError>;
+    unsafe fn free_pages(&self, address: usize, pages: NonZeroUsize) -> Result<(), EfiError>;
 
     /// Frees a pool allocation, returning an error if allocator state is unavailable.
     /// Calls `invalidate` only after acquiring exclusive access and before releasing the allocation.
@@ -680,6 +681,9 @@ pub fn core_allocate_pool(pool_type: efi::MemoryType, size: usize) -> Result<*mu
 /// current implementation does not track allocations, so the caller is
 /// responsible for ensuring the pointer is valid.
 unsafe extern "efiapi" fn free_pool(buffer: *mut c_void) -> efi::Status {
+    let Some(buffer) = NonNull::new(buffer) else {
+        return efi::Status::INVALID_PARAMETER;
+    };
     // SAFETY: The caller is responsible for ensuring `buffer` points to a valid allocation.
     match unsafe { core_free_pool(buffer) } {
         Ok(()) => efi::Status::SUCCESS,
@@ -700,13 +704,10 @@ unsafe extern "efiapi" fn free_pool(buffer: *mut c_void) -> efi::Status {
 /// from [`core_allocate_pool`]. This is needed to locate allocation signatures.
 /// The current implementation does not track allocations, so the caller is
 /// responsible for ensuring the pointer is valid.
-pub unsafe fn core_free_pool(buffer: *mut c_void) -> Result<(), EfiError> {
-    if buffer.is_null() {
-        return Err(EfiError::InvalidParameter);
-    }
+pub unsafe fn core_free_pool(buffer: NonNull<c_void>) -> Result<(), EfiError> {
     let allocators = ALLOCATORS.checked_lock()?;
     // SAFETY: caller must ensure that buffer is a valid pointer and that it was
-    // originally allocated via allocate_pool(). It is null-checked above.
+    // originally allocated via allocate_pool(). NonNull establishes that it is not null.
     unsafe {
         for allocator in STATIC_ALLOCATORS.iter().map(|(allocator, _)| *allocator).chain(allocators.iter_dynamic()) {
             match allocator.free_pool(buffer) {
@@ -742,6 +743,9 @@ unsafe extern "efiapi" fn allocate_pages(
     if memory.is_null() {
         return efi::Status::INVALID_PARAMETER;
     }
+    let Some(pages) = NonZeroUsize::new(pages) else {
+        return efi::Status::INVALID_PARAMETER;
+    };
 
     // Per the UEFI spec, the input value at `*memory` is only consumed for `ALLOCATE_MAX_ADDRESS`
     // and `ALLOCATE_ADDRESS`. For `ALLOCATE_ANY_PAGES`, the input is ignored, so we must not read
@@ -774,7 +778,7 @@ unsafe extern "efiapi" fn allocate_pages(
 pub fn core_allocate_pages(
     allocation_type: efi::AllocateType,
     memory_type: efi::MemoryType,
-    pages: usize,
+    pages: NonZeroUsize,
     memory: efi::PhysicalAddress,
     alignment: Option<usize>,
 ) -> Result<efi::PhysicalAddress, EfiError> {
@@ -841,6 +845,9 @@ pub fn memory_type_for_handle(handle: efi::Handle) -> Option<efi::MemoryType> {
 /// `memory` must be a valid physical address corresponding to a previously allocated page range.
 /// The caller must have exclusive ownership of the memory being freed.
 unsafe extern "efiapi" fn free_pages(memory: efi::PhysicalAddress, pages: usize) -> efi::Status {
+    let Some(pages) = NonZeroUsize::new(pages) else {
+        return efi::Status::INVALID_PARAMETER;
+    };
     // SAFETY: The caller is responsible for ensuring `memory` is a valid, previously allocated address.
     match unsafe { core_free_pages(memory, pages) } {
         Ok(()) => efi::Status::SUCCESS,
@@ -859,8 +866,8 @@ unsafe extern "efiapi" fn free_pages(memory: efi::PhysicalAddress, pages: usize)
 ///
 /// `memory` must be a valid physical address corresponding to a previously allocated page range.
 /// The caller must have exclusive ownership of the memory being freed.
-pub unsafe fn core_free_pages(memory: efi::PhysicalAddress, pages: usize) -> Result<(), EfiError> {
-    let size = match pages.checked_mul(UEFI_PAGE_SIZE) {
+pub unsafe fn core_free_pages(memory: efi::PhysicalAddress, pages: NonZeroUsize) -> Result<(), EfiError> {
+    let size = match pages.get().checked_mul(UEFI_PAGE_SIZE) {
         Some(size) => size,
         None => return Err(EfiError::InvalidParameter),
     };
@@ -1205,13 +1212,13 @@ fn process_hob_allocations(hob_list: &HobList) {
                     let alloc_res = match gcd_desc.memory_type {
                         // if this is system memory, we use core_allocate_pages to allocate it
                         // so that we can track the allocation in the allocator
-                        GcdMemoryType::SystemMemory => core_allocate_pages(
-                            efi::ALLOCATE_ADDRESS,
-                            desc.memory_type,
-                            uefi_size_to_pages!(desc.memory_length as usize),
-                            address,
-                            None,
-                        ),
+                        GcdMemoryType::SystemMemory => {
+                            NonZeroUsize::new(uefi_size_to_pages!(desc.memory_length as usize))
+                                .ok_or(EfiError::InvalidParameter)
+                                .and_then(|pages| {
+                                    core_allocate_pages(efi::ALLOCATE_ADDRESS, desc.memory_type, pages, address, None)
+                                })
+                        }
                         GcdMemoryType::NonExistent | GcdMemoryType::Unaccepted => {
                             // we can't allocate memory in a non-existent or unaccepted memory type
                             log::error!(
@@ -1278,7 +1285,13 @@ fn process_hob_allocations(hob_list: &HobList) {
 
             // SAFETY: `address` is a local variable set to 0 for null pointer detection and this is
             // valid expected usage.
-            let status = core_allocate_pages(efi::ALLOCATE_ADDRESS, efi::BOOT_SERVICES_DATA, 1, address, None);
+            let status = core_allocate_pages(
+                efi::ALLOCATE_ADDRESS,
+                efi::BOOT_SERVICES_DATA,
+                core::num::NonZeroUsize::MIN,
+                address,
+                None,
+            );
 
             if status.is_err() {
                 // if we failed, we should just continue, we will still unmap page 0, but it will be possible to
@@ -1792,7 +1805,8 @@ mod tests {
                 &[EFiMemoryTypeInformation { memory_type, number_of_pages: 1 }],
             );
 
-            let page = core_allocate_pages(efi::ALLOCATE_ANY_PAGES, memory_type, 1, 0, None).unwrap();
+            let page = core_allocate_pages(efi::ALLOCATE_ANY_PAGES, memory_type, core::num::NonZeroUsize::MIN, 0, None)
+                .unwrap();
             let pool_size = 0x23C162;
             let buffer = core_allocate_pool(memory_type, pool_size).unwrap();
             let allocator = core_get_allocator(memory_type).unwrap();
@@ -1806,8 +1820,8 @@ mod tests {
 
             // SAFETY: page and buffer were allocated above and have not been freed.
             unsafe {
-                core_free_pages(page, 1).unwrap();
-                core_free_pool(buffer).unwrap();
+                core_free_pages(page, NonZeroUsize::MIN).unwrap();
+                core_free_pool(core::ptr::NonNull::new(buffer).unwrap()).unwrap();
             }
             // Large pool allocations return their pages to the GCD when freed.
             assert_eq!(bin_usage(memory_type), (0, peak));
@@ -1815,7 +1829,7 @@ mod tests {
             let reused = core_allocate_pool(memory_type, pool_size).unwrap();
             assert_eq!(bin_usage(memory_type), (pool_pages, peak));
             // SAFETY: reused was allocated above and has not been freed.
-            unsafe { core_free_pool(reused).unwrap() };
+            unsafe { core_free_pool(core::ptr::NonNull::new(reused).unwrap()).unwrap() };
         });
     }
 
@@ -1850,8 +1864,8 @@ mod tests {
 
                 // SAFETY: first and second were allocated above and have not been freed.
                 unsafe {
-                    core_free_pool(first).unwrap();
-                    core_free_pool(second).unwrap();
+                    core_free_pool(core::ptr::NonNull::new(first).unwrap()).unwrap();
+                    core_free_pool(core::ptr::NonNull::new(second).unwrap()).unwrap();
                 }
                 assert_eq!(bin_usage(memory_type), (backing_pages as u64, backing_pages as u32));
             });
@@ -1864,7 +1878,7 @@ mod tests {
             let _manager = MEMORY_BIN_MANAGER.checked_lock().expect("memory bin manager should be available");
             let buffer = core_allocate_pool(efi::BOOT_SERVICES_DATA, UEFI_PAGE_SIZE).unwrap();
             // SAFETY: buffer was allocated above and has not been freed.
-            unsafe { core_free_pool(buffer).unwrap() };
+            unsafe { core_free_pool(core::ptr::NonNull::new(buffer).unwrap()).unwrap() };
         });
     }
 
@@ -2513,7 +2527,7 @@ mod tests {
                 assert!(allocator.allocate_pool(0x1000, core::ptr::addr_of_mut!(buffer_ptr)).is_ok());
                 assert!(!buffer_ptr.is_null());
                 assert!(allocator.get_memory_ranges().expect("test ranges available").next().is_some());
-                assert!(allocator.free_pool(buffer_ptr).is_ok());
+                assert!(allocator.free_pool(NonNull::new(buffer_ptr).unwrap()).is_ok());
                 assert!(allocator.get_memory_ranges().expect("test ranges available").next().is_some());
             }
         });
@@ -2535,7 +2549,7 @@ mod tests {
                 #[allow(clippy::no_effect_underscore_binding)]
                 let _alloc_trait: &dyn core::alloc::Allocator = allocator;
 
-                assert!(allocator.free_pool(buffer_ptr).is_ok());
+                assert!(allocator.free_pool(NonNull::new(buffer_ptr).unwrap()).is_ok());
                 assert!(allocator.get_memory_ranges().expect("test ranges available").next().is_some());
             }
         });
@@ -2557,10 +2571,25 @@ mod tests {
                 #[allow(clippy::no_effect_underscore_binding)]
                 let _alloc_trait: &dyn core::alloc::Allocator = allocator;
 
-                assert!(allocator.free_pool(buffer_ptr).is_ok());
+                assert!(allocator.free_pool(NonNull::new(buffer_ptr).unwrap()).is_ok());
                 assert!(allocator.get_memory_ranges().expect("test ranges available").next().is_some());
             }
         });
+    }
+
+    #[test]
+    fn page_services_reject_invalid_ranges_before_accessing_allocator_state() {
+        let mut address = core::mem::MaybeUninit::<efi::PhysicalAddress>::uninit();
+        // SAFETY: The output pointer is writable; AllocateAnyPages must not read its uninitialized value.
+        let status =
+            unsafe { allocate_pages(efi::ALLOCATE_ANY_PAGES, efi::BOOT_SERVICES_DATA, 0, address.as_mut_ptr()) };
+        assert_eq!(status, efi::Status::INVALID_PARAMETER);
+
+        // SAFETY: A zero page count must be rejected before attempting to access memory or allocator state.
+        assert_eq!(unsafe { free_pages(0, 0) }, efi::Status::INVALID_PARAMETER);
+
+        // SAFETY: The unaligned address must be rejected before attempting to access allocator state.
+        assert_eq!(unsafe { free_pages(0x1001, 1) }, efi::Status::INVALID_PARAMETER);
     }
 
     #[test]
