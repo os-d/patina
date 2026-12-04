@@ -154,6 +154,48 @@ memory to satisfy a request.
 
 ## Global Coherency Domain (GCD)
 
+### Page Guard
+
+Platforms can opt into page guard through their `MemoryInfo` implementation:
+
+```rust,ignore
+fn page_and_pool_guard_enabled() -> (bool, bool) {
+  (true, false)
+}
+```
+
+Both settings default to false. Pool guard is not yet implemented; its setting does not enable per-object protection.
+Page guard becomes active after paging initialization and applies to subsequent GCD system-memory allocations,
+regardless of their owner or EFI memory type. Non-system-memory resources, earlier allocations, page-table storage,
+and GCD descriptor storage are exempt. Existing allocations are not retroactively guarded.
+
+Each guarded allocation has an inaccessible 4-KiB page immediately before and after the payload. Adjacent allocations
+can share a guard: one allocation's tail guard also serves as the next allocation's head guard. Sharing requires matching
+allocator and device ownership so that ownership-preserving frees respect allocation bins. Each guard tracks independent
+claims from its left and right allocations and remains reserved until both claims have been released.
+The payload retains its requested alignment; alignment padding remains outside the reservation.
+Exact-address requests fail if the payload and both guards cannot be reserved or reused at that address. For maximum-address
+requests, the entire reservation, including both guards, must fit below the inclusive maximum.
+
+Guard metadata is internal to the GCD and survives descriptor splitting and merging without changing PI descriptor
+layouts. Ordinary allocation and freeing cannot claim a live guard. Attribute and capability changes use normal GCD
+validation and retain guard ownership metadata; explicitly changing attributes can override guard protection.
+Guard allocation does not check alias mappings; alias virtual addresses are assumed to lie outside physical memory.
+Guard pages retain their allocation's memory type in the EFI memory map and merge with adjacent descriptors when their
+reported type and attributes match. This does not change their internal GCD boundaries or page-table protection.
+Runtime allocations and their guard pages persist into the OS as runtime memory.
+
+Partial frees are supported, but protection remains at the original allocation's outer boundaries. The two guards
+retain that allocation's claims until every payload page from that allocation has been freed. A shared guard remains
+reserved while either allocation still needs it, with protection subject to explicit attribute changes. No new guards are created at interior
+partial-free boundaries. Freed interior pages may be reused, with independent guard lifetimes for new allocations.
+
+This mode costs up to two extra pages per guarded allocation; a contiguous run of allocations sharing every internal
+guard uses one guard page between each pair plus one at either end. It also costs additional GCD descriptors and potentially additional page
+tables. Pool backing allocations can receive outer guards, but individual pool objects are still suballocated normally.
+Page guards detect CPU accesses into their unmapped pages; they do not detect accesses that skip over a guard or DMA
+accesses without corresponding IOMMU protection.
+
 ### GCD - General Architecture and Performance
 
 The GCD tracks memory allocations at the system level to provide a global view of the memory map. In addition, this is

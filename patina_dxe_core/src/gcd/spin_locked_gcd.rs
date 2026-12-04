@@ -8,6 +8,7 @@
 //!
 
 mod io_gcd;
+mod page_guard;
 mod paging;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
@@ -15,7 +16,11 @@ mod tests;
 
 use crate::pecoff::UefiPeInfo;
 use alloc::{boxed::Box, slice, vec, vec::Vec};
-use core::{fmt::Display, ptr};
+use core::{
+    fmt::Display,
+    ptr,
+    sync::atomic::{AtomicBool, Ordering},
+};
 #[cfg(test)]
 use io_gcd::IO_BLOCK_SLICE_LEN;
 use io_gcd::IoGCD;
@@ -57,7 +62,7 @@ use super::{
     },
 };
 
-const MEMORY_BLOCK_SLICE_LEN: usize = 4096;
+const MEMORY_BLOCK_SLICE_LEN: usize = 2048;
 pub const MEMORY_BLOCK_SLICE_SIZE: usize = MEMORY_BLOCK_SLICE_LEN * node_size::<MemoryBlock>();
 const MEMORY_DESCRIPTOR_RESERVE: usize = 16;
 
@@ -401,7 +406,9 @@ impl GCD {
             Err(InternalError::MemoryBlock(MemoryBlockError::BlockOutsideRange)) => error!(EfiError::NotFound),
             Err(InternalError::MemoryBlock(MemoryBlockError::InvalidStateTransition)) => match block {
                 MemoryBlock::Unallocated(_) => error!(EfiError::NotFound),
-                MemoryBlock::Allocated(_) => error!(EfiError::AccessDenied),
+                MemoryBlock::Allocated(_) | MemoryBlock::Guarded(..) | MemoryBlock::Guard(..) => {
+                    error!(EfiError::AccessDenied)
+                }
             },
             Err(InternalError::Slice(SliceError::OutOfSpace)) => error!(EfiError::OutOfResources),
             Err(e) => panic!("{e:?}"),
@@ -542,8 +549,8 @@ impl GCD {
             }
 
             match block {
-                MemoryBlock::Unallocated(_) => return Err(EfiError::NotFound),
-                MemoryBlock::Allocated(_) => {}
+                MemoryBlock::Unallocated(_) | MemoryBlock::Guard(..) => return Err(EfiError::NotFound),
+                MemoryBlock::Allocated(_) | MemoryBlock::Guarded(..) => {}
             }
 
             // Advance to the end of this block or the end of the requested range
@@ -576,9 +583,36 @@ impl GCD {
         log::trace!(target: "gcd_measure", "search");
         let idx = memory_blocks.get_closest_idx(&(base_address as u64)).ok_or(EfiError::NotFound)?;
 
+        let preserve_ownership = matches!(transition, MemoryStateTransition::FreePreservingOwnership);
+        let extent = match memory_blocks.get_with_idx(idx) {
+            Some(MemoryBlock::Guarded(_, extent)) => Some(*extent),
+            _ => None,
+        };
+        if let Some(extent) = extent {
+            self.get_memory_block_allocation_state(base_address, len)?;
+            let end = base_address.checked_add(len).ok_or(EfiError::InvalidParameter)?;
+            let mut base = base_address;
+            while base < end {
+                let index = self.memory_blocks.get_closest_idx(&(base as u64)).ok_or(EfiError::NotFound)?;
+                let block_end = self.memory_blocks.get_with_idx(index).ok_or(EfiError::NotFound)?.end().min(end);
+                Self::split_state_transition_at_idx(
+                    &mut self.memory_blocks,
+                    index,
+                    base,
+                    block_end - base,
+                    if preserve_ownership {
+                        MemoryStateTransition::FreePreservingOwnership
+                    } else {
+                        MemoryStateTransition::Free
+                    },
+                )?;
+                base = block_end;
+            }
+            return self.release_unused_guards(extent, preserve_ownership);
+        }
         Self::split_state_transition_at_idx(memory_blocks, idx, base_address, len, transition)
-            .map(|_| ())
-            .map_err(core::convert::Into::into)
+            .map_err(EfiError::from)?;
+        Ok(())
     }
 
     #[cfg_attr(coverage, coverage(off))]
@@ -937,7 +971,9 @@ impl GCD {
         while let Some(idx) = current {
             let mb = blocks.get_with_idx(idx).expect("idx is valid from next_idx");
             let (descriptor, allocated) = match mb {
-                MemoryBlock::Allocated(descriptor) => (descriptor, true),
+                MemoryBlock::Allocated(descriptor)
+                | MemoryBlock::Guarded(descriptor, _)
+                | MemoryBlock::Guard(descriptor, _) => (descriptor, true),
                 MemoryBlock::Unallocated(descriptor) => (descriptor, false),
             };
             if filter(descriptor, allocated) {
@@ -967,7 +1003,9 @@ impl GCD {
         let idx = memory_blocks.get_closest_idx(&(address)).ok_or(EfiError::NotFound)?;
         let mb = memory_blocks.get_with_idx(idx).expect("idx is valid from get_closest_idx");
         let (descriptor, allocated) = match mb {
-            MemoryBlock::Allocated(descriptor) => (descriptor, true),
+            MemoryBlock::Allocated(descriptor)
+            | MemoryBlock::Guarded(descriptor, _)
+            | MemoryBlock::Guard(descriptor, _) => (descriptor, true),
             MemoryBlock::Unallocated(descriptor) => (descriptor, false),
         };
         if filter(descriptor, allocated) { Ok(*descriptor) } else { Err(EfiError::NotFound) }
@@ -1234,9 +1272,7 @@ impl GCD {
         let mut current = blocks.first_idx();
         while let Some(idx) = current {
             let mb = blocks.get_with_idx(idx).expect("idx is valid from next_idx");
-            let descriptor = match mb {
-                MemoryBlock::Allocated(descriptor) | MemoryBlock::Unallocated(descriptor) => descriptor,
-            };
+            let descriptor = mb.as_ref();
 
             if Self::is_efi_memory_map_descriptor(descriptor).is_some() {
                 count += 1;
@@ -1276,9 +1312,7 @@ impl GCD {
         let mut current = blocks.first_idx();
         while let Some(idx) = current {
             let mb = blocks.get_with_idx(idx).expect("idx is valid from next_idx");
-            let descriptor = match mb {
-                MemoryBlock::Allocated(descriptor) | MemoryBlock::Unallocated(descriptor) => descriptor,
-            };
+            let descriptor = mb.as_ref();
 
             if let Some(memory_type) = Self::is_efi_memory_map_descriptor(descriptor) {
                 let number_of_pages = uefi_size_to_pages!(descriptor.length as usize) as u64;
@@ -1331,20 +1365,27 @@ impl Display for GCD {
         while let Some(idx) = current {
             let mb = blocks.get_with_idx(idx).expect("idx is valid from next_idx");
             match mb {
-                MemoryBlock::Allocated(descriptor) | MemoryBlock::Unallocated(descriptor) => {
+                MemoryBlock::Allocated(descriptor)
+                | MemoryBlock::Unallocated(descriptor)
+                | MemoryBlock::Guarded(descriptor, _)
+                | MemoryBlock::Guard(descriptor, _) => {
                     let mem_type_str_idx =
                         usize::min(descriptor.memory_type as usize, Self::GCD_MEMORY_TYPE_NAMES.len() - 1);
-                    writelncrlf!(
+                    write!(
                         f,
-                        "{}  {:016x?}-{:016x?} {:016x?} {:016x?} {:016x?} {:016x?}",
+                        "{}  {:016x?}-{:016x?} {:016x?} {:016x?} {:016x?} ",
                         GCD::GCD_MEMORY_TYPE_NAMES.get(mem_type_str_idx).expect("mem_type_str_idx bounded by min()"),
                         descriptor.base_address,
                         descriptor.base_address + descriptor.length - 1,
                         descriptor.capabilities,
                         descriptor.attributes,
-                        descriptor.image_handle,
-                        descriptor.device_handle
+                        descriptor.image_handle
                     )?;
+                    if matches!(mb, MemoryBlock::Guard(..)) {
+                        writelncrlf!(f, "{:>16}", "GUARD")?;
+                    } else {
+                        writelncrlf!(f, "{:016x?}", descriptor.device_handle)?;
+                    }
                 }
             }
             current = blocks.next_idx(idx);
@@ -1389,6 +1430,7 @@ pub type MapChangeCallback = fn(MapChangeType);
 /// Implements a spin locked GCD suitable for use as a static global.
 pub struct SpinLockedGcd {
     memory: tpl_mutex::TplMutex<GCD>,
+    page_guard_enabled: AtomicBool,
     io: tpl_mutex::TplMutex<IoGCD>,
     memory_change_callback: Option<MapChangeCallback>,
     page_table: tpl_mutex::TplMutex<Option<Box<dyn PatinaPageTable>>>,
@@ -1410,6 +1452,7 @@ impl SpinLockedGcd {
     #[cfg_attr(coverage, coverage(off))]
     pub const fn new(memory_change_callback: Option<MapChangeCallback>) -> Self {
         Self {
+            page_guard_enabled: AtomicBool::new(false),
             memory: tpl_mutex::TplMutex::new(
                 efi::TPL_HIGH_LEVEL,
                 GCD {
@@ -1457,6 +1500,10 @@ impl SpinLockedGcd {
     pub fn prioritize_32_bit_memory(&self, value: bool) -> Result<(), EfiError> {
         self.memory.checked_lock()?.prioritize_32_bit_memory = value;
         Ok(())
+    }
+
+    pub(crate) fn enable_page_guard(&self, enabled: bool) {
+        self.page_guard_enabled.store(enabled, Ordering::Relaxed);
     }
 
     pub fn lock_memory_space(&self) -> Result<(), EfiError> {
@@ -1558,6 +1605,7 @@ impl SpinLockedGcd {
         mem.memory_space_locked = false;
         mem.maximum_address = 0;
         mem.memory_blocks = Rbt::new();
+        self.page_guard_enabled.store(false, Ordering::Relaxed);
         io.maximum_address = 0;
         io.io_blocks = Rbt::new();
         self.page_table.checked_lock().expect("test page table must be unlocked").take();
@@ -1669,6 +1717,34 @@ impl SpinLockedGcd {
         device_handle: Option<efi::Handle>,
     ) -> Result<usize, EfiError> {
         self.ensure_memory_descriptor_capacity()?;
+        let guarded = self.page_guard_enabled.load(Ordering::Relaxed) && memory_type == GcdMemoryType::SystemMemory;
+        if guarded {
+            let allocation = self.memory.checked_lock()?.allocate_guarded_memory_space_with_policy(
+                allocate_type,
+                alignment,
+                len,
+                image_handle,
+                device_handle,
+                &self.memory_protection_policy,
+            )?;
+            let base = allocation.base;
+            let protection = (|| {
+                for address in allocation.new_guards.into_iter().flatten() {
+                    let descriptor = self.get_memory_descriptor_for_address(address as u64, |_, _| true)?;
+                    self.set_paging_attributes(address, UEFI_PAGE_SIZE, descriptor.attributes)?;
+                }
+                let descriptor = self.get_memory_descriptor_for_address(base as u64, |_, _| true)?;
+                self.set_paging_attributes(base, len, descriptor.attributes)
+            })();
+            if let Err(error) = protection {
+                let _ = self.free_memory_space(base, len);
+                return Err(error);
+            }
+            if let Some(callback) = self.memory_change_callback {
+                callback(MapChangeType::AllocateMemorySpace);
+            }
+            return Ok(base);
+        }
         let result = self.memory.checked_lock()?.allocate_memory_space(
             allocate_type,
             memory_type,

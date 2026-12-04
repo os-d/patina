@@ -23,6 +23,20 @@ pub enum Error {
 pub enum MemoryBlock {
     Unallocated(dxe_services::MemorySpaceDescriptor),
     Allocated(dxe_services::MemorySpaceDescriptor),
+    Guarded(dxe_services::MemorySpaceDescriptor, GuardExtent),
+    Guard(dxe_services::MemorySpaceDescriptor, GuardOwners),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GuardOwners {
+    pub left: usize,
+    pub right: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuardExtent {
+    pub start: usize,
+    pub end: usize,
 }
 
 pub enum StateTransition {
@@ -34,6 +48,9 @@ pub enum StateTransition {
     FreePreservingOwnership,
     SetAttributes(u64),
     SetCapabilities(u64),
+    MarkGuarded(GuardExtent),
+    MakeGuard(GuardExtent),
+    ReleaseGuard(GuardExtent),
 }
 
 impl Debug for StateTransition {
@@ -64,6 +81,9 @@ impl Debug for StateTransition {
             StateTransition::SetCapabilities(capabilities) => {
                 f.debug_struct("SetCapabilities").field("capabilities", &format_args!("{capabilities:#X}")).finish()
             }
+            StateTransition::MarkGuarded(extent) => f.debug_tuple("MarkGuarded").field(extent).finish(),
+            StateTransition::MakeGuard(extent) => f.debug_tuple("MakeGuard").field(extent).finish(),
+            StateTransition::ReleaseGuard(extent) => f.debug_tuple("ReleaseGuard").field(extent).finish(),
         }
     }
 }
@@ -173,9 +193,16 @@ impl MemoryBlock {
     }
 
     pub fn is_same_state(&self, other: &MemoryBlock) -> bool {
+        match (self, other) {
+            (Self::Guarded(_, left), Self::Guarded(_, right)) if left == right => {}
+            (Self::Guarded(..) | Self::Guard(..), _) | (_, Self::Guarded(..) | Self::Guard(..)) => return false,
+            _ => {}
+        }
         matches!((self, other),
           (MemoryBlock::Unallocated(self_desc), MemoryBlock::Unallocated(other_desc)) |
-          (MemoryBlock::Allocated(self_desc), MemoryBlock::Allocated(other_desc))
+          (MemoryBlock::Allocated(self_desc), MemoryBlock::Allocated(other_desc)) |
+          (MemoryBlock::Guarded(self_desc, _), MemoryBlock::Guarded(other_desc, _)) |
+          (MemoryBlock::Guard(self_desc, _), MemoryBlock::Guard(other_desc, _))
             if self_desc.memory_type == other_desc.memory_type
               && self_desc.attributes == other_desc.attributes
               && self_desc.capabilities == other_desc.capabilities
@@ -200,6 +227,60 @@ impl MemoryBlock {
             StateTransition::FreePreservingOwnership => self.free_transition(true),
             StateTransition::SetAttributes(attributes) => self.attribute_transition(attributes),
             StateTransition::SetCapabilities(capabilities) => self.capabilities_transition(capabilities),
+            StateTransition::MarkGuarded(extent) => match *self {
+                Self::Allocated(descriptor) => {
+                    *self = Self::Guarded(descriptor, extent);
+                    Ok(())
+                }
+                _ => Err(Error::InvalidStateTransition),
+            },
+            StateTransition::MakeGuard(extent) => match *self {
+                Self::Allocated(mut descriptor) => {
+                    descriptor.attributes =
+                        crate::gcd::MemoryProtectionPolicy::apply_guarded_page_attributes(descriptor.attributes);
+                    let owners = if descriptor.base_address < extent.start as u64 {
+                        GuardOwners { left: 0, right: extent.start }
+                    } else {
+                        GuardOwners { left: extent.start, right: 0 }
+                    };
+                    *self = Self::Guard(descriptor, owners);
+                    Ok(())
+                }
+                Self::Guard(descriptor, mut owners) => {
+                    let slot = if descriptor.base_address < extent.start as u64 {
+                        &mut owners.right
+                    } else {
+                        &mut owners.left
+                    };
+                    if *slot != 0 {
+                        return Err(Error::InvalidStateTransition);
+                    }
+                    *slot = extent.start;
+                    *self = Self::Guard(descriptor, owners);
+                    Ok(())
+                }
+                _ => Err(Error::InvalidStateTransition),
+            },
+            StateTransition::ReleaseGuard(extent) => match *self {
+                Self::Guard(descriptor, mut owners) => {
+                    let slot = if descriptor.base_address < extent.start as u64 {
+                        &mut owners.right
+                    } else {
+                        &mut owners.left
+                    };
+                    if *slot != extent.start {
+                        return Err(Error::InvalidStateTransition);
+                    }
+                    *slot = 0;
+                    *self = if owners == GuardOwners::default() {
+                        Self::Allocated(descriptor)
+                    } else {
+                        Self::Guard(descriptor, owners)
+                    };
+                    Ok(())
+                }
+                _ => Err(Error::InvalidStateTransition),
+            },
         }
     }
 
@@ -273,13 +354,15 @@ impl MemoryBlock {
                 *self = Self::Allocated(*md);
                 Ok(())
             }
-            Self::Allocated(_) => Err(Error::InvalidStateTransition),
+            Self::Allocated(_) | Self::Guarded(..) | Self::Guard(..) => Err(Error::InvalidStateTransition),
         }
     }
 
     pub fn free_transition(&mut self, preserve_ownership: bool) -> Result<(), Error> {
         match self {
-            Self::Allocated(md) if md.memory_type != dxe_services::GcdMemoryType::NonExistent => {
+            Self::Allocated(md) | Self::Guarded(md, _)
+                if md.memory_type != dxe_services::GcdMemoryType::NonExistent =>
+            {
                 if !preserve_ownership {
                     md.image_handle = 0 as efi::Handle;
                 }
@@ -298,7 +381,7 @@ impl MemoryBlock {
 
     pub fn attribute_transition(&mut self, attributes: u64) -> Result<(), Error> {
         match self {
-            Self::Allocated(md) | Self::Unallocated(md)
+            Self::Allocated(md) | Self::Unallocated(md) | Self::Guarded(md, _) | Self::Guard(md, _)
                 if md.memory_type != dxe_services::GcdMemoryType::NonExistent =>
             {
                 if (md.capabilities | attributes) == md.capabilities {
@@ -325,7 +408,7 @@ impl MemoryBlock {
 
     pub fn capabilities_transition(&mut self, capabilities: u64) -> Result<(), Error> {
         match self {
-            Self::Allocated(md) | Self::Unallocated(md)
+            Self::Allocated(md) | Self::Unallocated(md) | Self::Guarded(md, _) | Self::Guard(md, _)
                 if md.memory_type != dxe_services::GcdMemoryType::NonExistent =>
             {
                 if (capabilities & md.attributes) == md.attributes {
@@ -374,7 +457,10 @@ impl MemoryBlock {
 impl AsRef<dxe_services::MemorySpaceDescriptor> for MemoryBlock {
     fn as_ref(&self) -> &dxe_services::MemorySpaceDescriptor {
         match self {
-            MemoryBlock::Unallocated(msd) | MemoryBlock::Allocated(msd) => msd,
+            MemoryBlock::Unallocated(msd)
+            | MemoryBlock::Allocated(msd)
+            | MemoryBlock::Guarded(msd, _)
+            | MemoryBlock::Guard(msd, _) => msd,
         }
     }
 }
@@ -382,7 +468,10 @@ impl AsRef<dxe_services::MemorySpaceDescriptor> for MemoryBlock {
 impl AsMut<dxe_services::MemorySpaceDescriptor> for MemoryBlock {
     fn as_mut(&mut self) -> &mut dxe_services::MemorySpaceDescriptor {
         match self {
-            MemoryBlock::Unallocated(msd) | MemoryBlock::Allocated(msd) => msd,
+            MemoryBlock::Unallocated(msd)
+            | MemoryBlock::Allocated(msd)
+            | MemoryBlock::Guarded(msd, _)
+            | MemoryBlock::Guard(msd, _) => msd,
         }
     }
 }
@@ -470,7 +559,7 @@ mod memory_block_tests {
                 assert_eq!(md.image_handle, 0 as efi::Handle);
                 assert_eq!(md.device_handle, 0 as efi::Handle);
             }
-            MemoryBlock::Unallocated(_) => panic!("Expected Allocated"),
+            _ => panic!("Expected Allocated"),
         }
 
         // test free transition
@@ -481,7 +570,7 @@ mod memory_block_tests {
                 assert_eq!(md.image_handle, 0 as efi::Handle);
                 assert_eq!(md.device_handle, 0 as efi::Handle);
             }
-            MemoryBlock::Allocated(_) => panic!("Expected Unallocated"),
+            _ => panic!("Expected Unallocated"),
         }
 
         // test capabilities transition

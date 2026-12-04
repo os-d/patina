@@ -153,6 +153,402 @@ fn fill_gcd_descriptor_reserve(gcd: &SpinLockedGcd) {
 }
 
 #[test]
+fn test_gcd_page_guard_shared_neighbors_and_free_orders() {
+    with_locked_state(|| {
+        for strategy in [AllocateType::BottomUp(None), AllocateType::TopDown(None)] {
+            for reverse_free in [false, true] {
+                let gcd = SpinLockedGcd::new(None);
+                init_gcd_growth_test(&gcd);
+                let mut memory = gcd.memory.checked_lock().unwrap();
+                let owner = protocol_db::EFI_BOOT_SERVICES_DATA_ALLOCATOR_HANDLE;
+                let first = memory
+                    .allocate_guarded_memory_space(strategy, UEFI_PAGE_SHIFT, 2 * UEFI_PAGE_SIZE, owner, None)
+                    .unwrap();
+                let second = memory
+                    .allocate_guarded_memory_space(strategy, UEFI_PAGE_SHIFT, 2 * UEFI_PAGE_SIZE, owner, None)
+                    .unwrap();
+                let lower = first.min(second);
+                let upper = first.max(second);
+                assert_eq!(upper - lower, 3 * UEFI_PAGE_SIZE);
+                let shared = lower + 2 * UEFI_PAGE_SIZE;
+                let index = memory.memory_blocks.get_closest_idx(&(shared as u64)).unwrap();
+                assert!(matches!(memory.memory_blocks.get_with_idx(index), Some(MemoryBlock::Guard(_, owners))
+                    if owners.left == lower && owners.right == upper));
+                let (released, surviving) = if reverse_free { (second, first) } else { (first, second) };
+                memory.free_memory_space(released, UEFI_PAGE_SIZE, MemoryStateTransition::Free).unwrap();
+                let index = memory.memory_blocks.get_closest_idx(&(shared as u64)).unwrap();
+                assert!(matches!(memory.memory_blocks.get_with_idx(index), Some(MemoryBlock::Guard(_, owners))
+                    if owners.left != 0 && owners.right != 0));
+                memory
+                    .free_memory_space(released + UEFI_PAGE_SIZE, UEFI_PAGE_SIZE, MemoryStateTransition::Free)
+                    .unwrap();
+                let index = memory.memory_blocks.get_closest_idx(&(shared as u64)).unwrap();
+                assert!(matches!(memory.memory_blocks.get_with_idx(index), Some(MemoryBlock::Guard(_, owners))
+                    if (owners.left == surviving && owners.right == 0) || (owners.left == 0 && owners.right == surviving)));
+                assert!(
+                    memory
+                        .allocate_memory_space(
+                            AllocateType::Address(shared),
+                            GcdMemoryType::SystemMemory,
+                            UEFI_PAGE_SHIFT,
+                            UEFI_PAGE_SIZE,
+                            owner,
+                            None
+                        )
+                        .is_err()
+                );
+                memory.free_memory_space(surviving, 2 * UEFI_PAGE_SIZE, MemoryStateTransition::Free).unwrap();
+                for address in [lower - UEFI_PAGE_SIZE, shared, upper + 2 * UEFI_PAGE_SIZE] {
+                    assert!(
+                        memory.get_memory_descriptor_for_address(address as u64, |_, allocated| !allocated).is_ok()
+                    );
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn test_gcd_page_guard_shared_gap_reuses_both_guards() {
+    with_locked_state(|| {
+        let gcd = SpinLockedGcd::new(None);
+        init_gcd_growth_test(&gcd);
+        let mut memory = gcd.memory.checked_lock().unwrap();
+        let owner = protocol_db::EFI_BOOT_SERVICES_DATA_ALLOCATOR_HANDLE;
+        let first = memory
+            .allocate_guarded_memory_space(AllocateType::BottomUp(None), UEFI_PAGE_SHIFT, UEFI_PAGE_SIZE, owner, None)
+            .unwrap();
+        let middle = memory
+            .allocate_guarded_memory_space(AllocateType::BottomUp(None), UEFI_PAGE_SHIFT, UEFI_PAGE_SIZE, owner, None)
+            .unwrap();
+        let last = memory
+            .allocate_guarded_memory_space(AllocateType::BottomUp(None), UEFI_PAGE_SHIFT, UEFI_PAGE_SIZE, owner, None)
+            .unwrap();
+        assert_eq!(middle, first + 2 * UEFI_PAGE_SIZE);
+        assert_eq!(last, middle + 2 * UEFI_PAGE_SIZE);
+        memory.free_memory_space(middle, UEFI_PAGE_SIZE, MemoryStateTransition::FreePreservingOwnership).unwrap();
+        let count = memory.memory_blocks.len();
+        assert_eq!(
+            memory
+                .allocate_guarded_memory_space(
+                    AllocateType::Address(middle),
+                    UEFI_PAGE_SHIFT,
+                    UEFI_PAGE_SIZE,
+                    owner,
+                    None
+                )
+                .unwrap(),
+            middle
+        );
+        assert_eq!(memory.memory_blocks.len(), count);
+        memory.free_memory_space(first, UEFI_PAGE_SIZE, MemoryStateTransition::FreePreservingOwnership).unwrap();
+        memory.free_memory_space(last, UEFI_PAGE_SIZE, MemoryStateTransition::FreePreservingOwnership).unwrap();
+        for address in [middle - UEFI_PAGE_SIZE, middle + UEFI_PAGE_SIZE] {
+            let index = memory.memory_blocks.get_closest_idx(&(address as u64)).unwrap();
+            assert!(matches!(memory.memory_blocks.get_with_idx(index), Some(MemoryBlock::Guard(..))));
+        }
+        memory.free_memory_space(middle, UEFI_PAGE_SIZE, MemoryStateTransition::FreePreservingOwnership).unwrap();
+        for address in [first - UEFI_PAGE_SIZE, middle - UEFI_PAGE_SIZE, middle + UEFI_PAGE_SIZE, last + UEFI_PAGE_SIZE]
+        {
+            let descriptor =
+                memory.get_memory_descriptor_for_address(address as u64, |_, allocated| !allocated).unwrap();
+            assert_eq!(descriptor.image_handle, owner);
+        }
+    });
+}
+
+#[test]
+fn test_gcd_page_guard_only_new_guards_update_paging() {
+    with_locked_state(|| {
+        for strategy in [AllocateType::BottomUp(None), AllocateType::TopDown(None)] {
+            let gcd = SpinLockedGcd::new(None);
+            init_gcd_growth_test(&gcd);
+            let table = Rc::new(RefCell::new(MockPageTable::new()));
+            gcd.add_test_page_table(Box::new(MockPageTableWrapper::new(Rc::clone(&table))));
+            gcd.enable_page_guard(true);
+            let owner = protocol_db::EFI_BOOT_SERVICES_DATA_ALLOCATOR_HANDLE;
+            let mut bases = Vec::new();
+            for new_guard_count in [2, 1, 1] {
+                let before = table.borrow().get_unmapped_regions().len();
+                let base = gcd
+                    .allocate_memory_space(
+                        strategy,
+                        GcdMemoryType::SystemMemory,
+                        UEFI_PAGE_SHIFT,
+                        UEFI_PAGE_SIZE,
+                        owner,
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(table.borrow().get_unmapped_regions().len() - before, new_guard_count);
+                let descriptor = gcd.get_memory_descriptor_for_address(base as u64, |_, _| true).unwrap();
+                assert_eq!(descriptor.attributes, efi::MEMORY_WB | efi::MEMORY_XP);
+                bases.push(base);
+            }
+            let middle = bases[1];
+            gcd.free_memory_space(middle, UEFI_PAGE_SIZE).unwrap();
+            let before = table.borrow().get_unmapped_regions();
+            assert_eq!(
+                gcd.allocate_memory_space(
+                    AllocateType::Address(middle),
+                    GcdMemoryType::SystemMemory,
+                    UEFI_PAGE_SHIFT,
+                    UEFI_PAGE_SIZE,
+                    owner,
+                    None,
+                ),
+                Ok(middle)
+            );
+            assert_eq!(table.borrow().get_unmapped_regions(), before);
+            for base in bases {
+                gcd.free_memory_space(base, UEFI_PAGE_SIZE).unwrap();
+            }
+        }
+    });
+}
+
+#[test]
+fn test_gcd_page_guard_shared_failure_preserves_neighbor() {
+    with_locked_state(|| {
+        for fail_unmap in [false, true] {
+            let gcd = SpinLockedGcd::new(None);
+            init_gcd_growth_test(&gcd);
+            let table = Rc::new(RefCell::new(MockPageTable::new()));
+            gcd.add_test_page_table(Box::new(MockPageTableWrapper::new(Rc::clone(&table))));
+            gcd.enable_page_guard(true);
+            let owner = protocol_db::EFI_BOOT_SERVICES_DATA_ALLOCATOR_HANDLE;
+            let base = gcd
+                .allocate_memory_space(
+                    AllocateType::TopDown(None),
+                    GcdMemoryType::SystemMemory,
+                    UEFI_PAGE_SHIFT,
+                    UEFI_PAGE_SIZE,
+                    owner,
+                    None,
+                )
+                .unwrap();
+            if fail_unmap {
+                table.borrow_mut().fail_next_unmap_memory_region(PagingError::OutOfResources);
+            } else {
+                table.borrow_mut().fail_next_map_memory_region(PagingError::OutOfResources);
+            }
+            let before = copy_memory_block(&gcd.memory.checked_lock().unwrap());
+            assert!(
+                gcd.allocate_memory_space(
+                    AllocateType::Address(base - 2 * UEFI_PAGE_SIZE),
+                    GcdMemoryType::SystemMemory,
+                    UEFI_PAGE_SHIFT,
+                    UEFI_PAGE_SIZE,
+                    owner,
+                    None
+                )
+                .is_err()
+            );
+            assert_eq!(before, copy_memory_block(&gcd.memory.checked_lock().unwrap()));
+            assert!(gcd.is_guard_page(base - UEFI_PAGE_SIZE).unwrap());
+            assert!(table.borrow().get_current_mappings().iter().any(|(address, _, _)| *address == base as u64));
+            gcd.free_memory_space(base, UEFI_PAGE_SIZE).unwrap();
+        }
+    });
+}
+
+#[test]
+fn test_gcd_page_guard_shared_maximum_and_alignment() {
+    with_locked_state(|| {
+        let gcd = SpinLockedGcd::new(None);
+        init_gcd_growth_test(&gcd);
+        let mut memory = gcd.memory.checked_lock().unwrap();
+        let owner = protocol_db::EFI_BOOT_SERVICES_DATA_ALLOCATOR_HANDLE;
+        let lower = memory
+            .allocate_guarded_memory_space(AllocateType::BottomUp(None), UEFI_PAGE_SHIFT, UEFI_PAGE_SIZE, owner, None)
+            .unwrap();
+        let upper = memory
+            .allocate_guarded_memory_space(AllocateType::BottomUp(None), UEFI_PAGE_SHIFT, UEFI_PAGE_SIZE, owner, None)
+            .unwrap();
+        memory
+            .set_memory_space_attributes(lower, UEFI_PAGE_SIZE, efi::MEMORY_WB | efi::MEMORY_RP | efi::MEMORY_XP)
+            .unwrap();
+        memory.free_memory_space(lower, UEFI_PAGE_SIZE, MemoryStateTransition::Free).unwrap();
+        assert!(
+            memory
+                .allocate_guarded_memory_space(
+                    AllocateType::TopDown(Some(upper - 2)),
+                    UEFI_PAGE_SHIFT,
+                    UEFI_PAGE_SIZE,
+                    owner,
+                    None
+                )
+                .is_err()
+        );
+        assert_eq!(
+            memory
+                .allocate_guarded_memory_space(
+                    AllocateType::TopDown(Some(upper - 1)),
+                    UEFI_PAGE_SHIFT,
+                    UEFI_PAGE_SIZE,
+                    owner,
+                    None
+                )
+                .unwrap(),
+            lower
+        );
+        let aligned = memory
+            .allocate_guarded_memory_space(AllocateType::BottomUp(None), 16, UEFI_PAGE_SIZE, owner, None)
+            .unwrap();
+        assert_eq!(aligned % (1 << 16), 0);
+        for address in [aligned - UEFI_PAGE_SIZE, aligned + UEFI_PAGE_SIZE] {
+            let index = memory.memory_blocks.get_closest_idx(&(address as u64)).unwrap();
+            assert!(matches!(memory.memory_blocks.get_with_idx(index), Some(MemoryBlock::Guard(..))));
+        }
+        memory.free_memory_space(aligned, UEFI_PAGE_SIZE, MemoryStateTransition::Free).unwrap();
+        memory.free_memory_space(lower, UEFI_PAGE_SIZE, MemoryStateTransition::Free).unwrap();
+        memory.free_memory_space(upper, UEFI_PAGE_SIZE, MemoryStateTransition::Free).unwrap();
+    });
+}
+
+#[test]
+fn test_gcd_page_guard_shared_requires_compatible_ownership() {
+    with_locked_state(|| {
+        let owner = protocol_db::EFI_BOOT_SERVICES_DATA_ALLOCATOR_HANDLE;
+        for (next_owner, next_device) in [(protocol_db::EFI_LOADER_DATA_ALLOCATOR_HANDLE, 1usize), (owner, 2usize)] {
+            let gcd = SpinLockedGcd::new(None);
+            init_gcd_growth_test(&gcd);
+            let mut memory = gcd.memory.checked_lock().unwrap();
+            let base = memory
+                .allocate_guarded_memory_space(
+                    AllocateType::BottomUp(None),
+                    UEFI_PAGE_SHIFT,
+                    UEFI_PAGE_SIZE,
+                    owner,
+                    Some(1usize as efi::Handle),
+                )
+                .unwrap();
+            assert!(
+                memory
+                    .allocate_guarded_memory_space(
+                        AllocateType::Address(base + 2 * UEFI_PAGE_SIZE),
+                        UEFI_PAGE_SHIFT,
+                        UEFI_PAGE_SIZE,
+                        next_owner,
+                        Some(next_device as efi::Handle)
+                    )
+                    .is_err()
+            );
+            let next = memory
+                .allocate_guarded_memory_space(
+                    AllocateType::BottomUp(None),
+                    UEFI_PAGE_SHIFT,
+                    UEFI_PAGE_SIZE,
+                    next_owner,
+                    Some(next_device as efi::Handle),
+                )
+                .unwrap();
+            assert_eq!(next, base + 3 * UEFI_PAGE_SIZE);
+            memory.free_memory_space(base, UEFI_PAGE_SIZE, MemoryStateTransition::FreePreservingOwnership).unwrap();
+            let descriptor = memory
+                .get_memory_descriptor_for_address((base + UEFI_PAGE_SIZE) as u64, |_, allocated| !allocated)
+                .unwrap();
+            assert_eq!(descriptor.image_handle, owner);
+            memory.free_memory_space(next, UEFI_PAGE_SIZE, MemoryStateTransition::Free).unwrap();
+        }
+    });
+}
+
+#[test]
+fn test_gcd_page_guard_alignment_and_partial_free() {
+    with_locked_state(|| {
+        let gcd = SpinLockedGcd::new(None);
+        init_gcd_growth_test(&gcd);
+        let mut memory = gcd.memory.checked_lock().unwrap();
+        let owner = protocol_db::EFI_BOOT_SERVICES_DATA_ALLOCATOR_HANDLE;
+        let length = 4 * UEFI_PAGE_SIZE;
+        let base = memory.allocate_guarded_memory_space(AllocateType::TopDown(None), 16, length, owner, None).unwrap();
+        assert_eq!(base % (1 << 16), 0);
+        for address in [base - UEFI_PAGE_SIZE, base + length] {
+            let index = memory.memory_blocks.get_closest_idx(&(address as u64)).unwrap();
+            assert!(matches!(memory.memory_blocks.get_with_idx(index), Some(MemoryBlock::Guard(..))));
+            assert_eq!(
+                memory.get_memory_descriptor_for_address(address as u64, |_, _| true).unwrap().attributes
+                    & efi::MEMORY_RP,
+                efi::MEMORY_RP
+            );
+            assert!(
+                memory
+                    .allocate_memory_space(
+                        AllocateType::Address(address),
+                        GcdMemoryType::SystemMemory,
+                        UEFI_PAGE_SHIFT,
+                        UEFI_PAGE_SIZE,
+                        owner,
+                        None
+                    )
+                    .is_err()
+            );
+            assert!(memory.free_memory_space(address, UEFI_PAGE_SIZE, MemoryStateTransition::Free).is_err());
+        }
+        memory.free_memory_space(base + UEFI_PAGE_SIZE, 2 * UEFI_PAGE_SIZE, MemoryStateTransition::Free).unwrap();
+        memory.free_memory_space(base, UEFI_PAGE_SIZE, MemoryStateTransition::Free).unwrap();
+        let index = memory.memory_blocks.get_closest_idx(&((base - UEFI_PAGE_SIZE) as u64)).unwrap();
+        assert!(matches!(memory.memory_blocks.get_with_idx(index), Some(MemoryBlock::Guard(..))));
+        memory.free_memory_space(base + 3 * UEFI_PAGE_SIZE, UEFI_PAGE_SIZE, MemoryStateTransition::Free).unwrap();
+        for address in [base - UEFI_PAGE_SIZE, base + length] {
+            assert!(memory.get_memory_descriptor_for_address(address as u64, |_, allocated| !allocated).is_ok());
+        }
+    });
+}
+
+#[test]
+fn test_gcd_page_guard_exact_address_and_maximum() {
+    with_locked_state(|| {
+        let gcd = SpinLockedGcd::new(None);
+        init_gcd_growth_test(&gcd);
+        let mut memory = gcd.memory.checked_lock().unwrap();
+        let owner = protocol_db::EFI_BOOT_SERVICES_DATA_ALLOCATOR_HANDLE;
+        let base = memory
+            .allocate_guarded_memory_space(AllocateType::BottomUp(None), UEFI_PAGE_SHIFT, UEFI_PAGE_SIZE, owner, None)
+            .unwrap();
+        assert!(
+            memory
+                .allocate_guarded_memory_space(
+                    AllocateType::Address(base),
+                    UEFI_PAGE_SHIFT,
+                    UEFI_PAGE_SIZE,
+                    owner,
+                    None
+                )
+                .is_err()
+        );
+        memory
+            .set_memory_space_attributes(base, UEFI_PAGE_SIZE, efi::MEMORY_WB | efi::MEMORY_RP | efi::MEMORY_XP)
+            .unwrap();
+        memory.free_memory_space(base, UEFI_PAGE_SIZE, MemoryStateTransition::Free).unwrap();
+        assert_eq!(
+            memory
+                .allocate_guarded_memory_space(
+                    AllocateType::Address(base),
+                    UEFI_PAGE_SHIFT,
+                    UEFI_PAGE_SIZE,
+                    owner,
+                    None
+                )
+                .unwrap(),
+            base
+        );
+        let maximum = base + 10 * UEFI_PAGE_SIZE - 1;
+        let next = memory
+            .allocate_guarded_memory_space(
+                AllocateType::TopDown(Some(maximum)),
+                UEFI_PAGE_SHIFT,
+                UEFI_PAGE_SIZE,
+                owner,
+                None,
+            )
+            .unwrap();
+        assert!(next + 2 * UEFI_PAGE_SIZE - 1 <= maximum);
+    });
+}
+
+#[test]
 fn test_gcd_descriptor_growth_lock_contention_restores_tpl() {
     use crate::events;
 
@@ -177,6 +573,424 @@ fn test_gcd_descriptor_growth_lock_contention_restores_tpl() {
         let old_tpl = events::checked_tpl_raise(efi::TPL_HIGH_LEVEL).expect("test TPL raise should succeed");
         events::restore_tpl(old_tpl);
         assert_eq!(old_tpl, efi::TPL_APPLICATION);
+    });
+}
+
+#[test]
+fn test_gcd_page_guard_public_allocation_and_memory_map() {
+    with_locked_state(|| {
+        for (handle, memory_type) in [
+            (protocol_db::EFI_BOOT_SERVICES_DATA_ALLOCATOR_HANDLE, efi::BOOT_SERVICES_DATA),
+            (protocol_db::EFI_BOOT_SERVICES_CODE_ALLOCATOR_HANDLE, efi::BOOT_SERVICES_CODE),
+            (protocol_db::EFI_LOADER_DATA_ALLOCATOR_HANDLE, efi::LOADER_DATA),
+            (protocol_db::EFI_LOADER_CODE_ALLOCATOR_HANDLE, efi::LOADER_CODE),
+            (protocol_db::EFI_RUNTIME_SERVICES_DATA_ALLOCATOR_HANDLE, efi::RUNTIME_SERVICES_DATA),
+            (protocol_db::EFI_RUNTIME_SERVICES_CODE_ALLOCATOR_HANDLE, efi::RUNTIME_SERVICES_CODE),
+            (protocol_db::RESERVED_MEMORY_ALLOCATOR_HANDLE, efi::RESERVED_MEMORY_TYPE),
+            (protocol_db::EFI_ACPI_RECLAIM_MEMORY_ALLOCATOR_HANDLE, efi::ACPI_RECLAIM_MEMORY),
+            (protocol_db::EFI_ACPI_MEMORY_NVS_ALLOCATOR_HANDLE, efi::ACPI_MEMORY_NVS),
+        ] {
+            crate::allocator::core_get_allocator(memory_type).unwrap();
+            let gcd = SpinLockedGcd::new(None);
+            init_gcd_growth_test(&gcd);
+            let table = Rc::new(RefCell::new(MockPageTable::new()));
+            gcd.add_test_page_table(Box::new(MockPageTableWrapper::new(Rc::clone(&table))));
+            gcd.enable_page_guard(true);
+            let base = gcd
+                .allocate_memory_space(
+                    AllocateType::TopDown(None),
+                    GcdMemoryType::SystemMemory,
+                    UEFI_PAGE_SHIFT,
+                    UEFI_PAGE_SIZE,
+                    handle,
+                    None,
+                )
+                .unwrap();
+            for address in [base - UEFI_PAGE_SIZE, base + UEFI_PAGE_SIZE] {
+                assert!(gcd.is_guard_page(address).unwrap());
+                assert!(table.borrow().get_unmapped_regions().contains(&(address as u64, UEFI_PAGE_SIZE as u64)));
+                let original = gcd.get_memory_descriptor_for_address(address as u64, |_, _| true).unwrap();
+                assert_eq!(gcd.set_memory_space_attributes(address, UEFI_PAGE_SIZE, efi::MEMORY_WB), Ok(()));
+                assert_eq!(gcd.set_memory_space_capabilities(address, UEFI_PAGE_SIZE, efi::MEMORY_WB), Ok(()));
+                let updated = gcd.get_memory_descriptor_for_address(address as u64, |_, _| true).unwrap();
+                assert_eq!(updated.attributes, efi::MEMORY_WB);
+                assert_eq!(updated.capabilities, efi::MEMORY_WB);
+                assert_eq!(updated.image_handle, original.image_handle);
+                assert_eq!(updated.device_handle, original.device_handle);
+                assert!(gcd.is_guard_page(address).unwrap());
+                assert!(table.borrow().get_current_mappings().iter().any(|(base, len, attrs)| {
+                    *base == address as u64
+                        && *len == UEFI_PAGE_SIZE as u64
+                        && !attrs.contains(MemoryAttributes::ReadProtect)
+                }));
+                gcd.set_memory_space_capabilities(address, UEFI_PAGE_SIZE, original.capabilities).unwrap();
+                gcd.set_memory_space_attributes(address, UEFI_PAGE_SIZE, original.attributes).unwrap();
+            }
+            assert!(table.borrow().get_current_mappings().iter().any(|(address, len, attrs)| {
+                *address == base as u64
+                    && *len == UEFI_PAGE_SIZE as u64
+                    && !attrs.contains(MemoryAttributes::ReadProtect)
+            }));
+            let count = gcd.memory.checked_lock().unwrap().memory_descriptor_count_for_efi_memory_map();
+            let mut map = vec![
+                efi::MemoryDescriptor {
+                    r#type: 0,
+                    physical_start: 0,
+                    virtual_start: 0,
+                    number_of_pages: 0,
+                    attribute: 0,
+                };
+                count
+            ];
+            for active_attributes in [false, true] {
+                let count = gcd.populate_efi_memory_map(&mut map, active_attributes).unwrap();
+                for address in [base - UEFI_PAGE_SIZE, base, base + UEFI_PAGE_SIZE] {
+                    let descriptor = map[..count]
+                        .iter()
+                        .find(|desc| {
+                            desc.physical_start <= address as u64
+                                && (address as u64) < desc.physical_start + desc.number_of_pages * UEFI_PAGE_SIZE as u64
+                        })
+                        .unwrap();
+                    assert_eq!(descriptor.r#type, memory_type);
+                    assert_eq!(descriptor.attribute & efi::MEMORY_RP, 0);
+                    if !active_attributes {
+                        let runtime = matches!(memory_type, efi::RUNTIME_SERVICES_CODE | efi::RUNTIME_SERVICES_DATA);
+                        assert_eq!(descriptor.attribute & efi::MEMORY_RUNTIME != 0, runtime);
+                    }
+                }
+                for pair in map[..count].windows(2) {
+                    assert!(
+                        pair[0].r#type != pair[1].r#type
+                            || pair[0].attribute != pair[1].attribute
+                            || pair[0].physical_start + pair[0].number_of_pages * UEFI_PAGE_SIZE as u64
+                                != pair[1].physical_start
+                    );
+                }
+                if !active_attributes || matches!(memory_type, efi::BOOT_SERVICES_DATA | efi::LOADER_DATA) {
+                    assert!(map[..count].iter().any(|desc| {
+                        desc.physical_start <= (base - UEFI_PAGE_SIZE) as u64
+                            && desc.physical_start + desc.number_of_pages * UEFI_PAGE_SIZE as u64
+                                >= (base + 2 * UEFI_PAGE_SIZE) as u64
+                    }));
+                }
+            }
+            gcd.enable_page_guard(false);
+            gcd.free_memory_space(base, UEFI_PAGE_SIZE).unwrap();
+            assert!(!gcd.is_guard_page(base - UEFI_PAGE_SIZE).unwrap());
+            assert!(!gcd.is_guard_page(base + UEFI_PAGE_SIZE).unwrap());
+        }
+    });
+}
+
+#[test]
+fn test_gcd_page_guard_aliases_and_split_capabilities() {
+    with_locked_state(|| {
+        let gcd = SpinLockedGcd::new(None);
+        init_gcd_growth_test(&gcd);
+        let table = Rc::new(RefCell::new(MockPageTable::new()));
+        gcd.add_test_page_table(Box::new(MockPageTableWrapper::new(Rc::clone(&table))));
+        gcd.enable_page_guard(true);
+        let length = 3 * UEFI_PAGE_SIZE;
+        let base = gcd
+            .allocate_memory_space(
+                AllocateType::TopDown(None),
+                GcdMemoryType::SystemMemory,
+                UEFI_PAGE_SHIFT,
+                length,
+                protocol_db::EFI_BOOT_SERVICES_DATA_ALLOCATOR_HANDLE,
+                None,
+            )
+            .unwrap();
+        let guard = base - UEFI_PAGE_SIZE;
+        for (virtual_address, physical_address) in [(guard, base), (base, guard)] {
+            assert_eq!(
+                gcd.map_aliased_memory_region(
+                    virtual_address as u64,
+                    physical_address as u64,
+                    UEFI_PAGE_SIZE as u64,
+                    efi::MEMORY_WB
+                ),
+                Ok(())
+            );
+        }
+        let descriptor = gcd.get_memory_descriptor_for_address(base as u64, |_, _| true).unwrap();
+        gcd.set_memory_space_capabilities(
+            base + UEFI_PAGE_SIZE,
+            UEFI_PAGE_SIZE,
+            descriptor.capabilities & !efi::MEMORY_RUNTIME,
+        )
+        .unwrap();
+        gcd.free_memory_space(base, length).unwrap();
+        assert!(!gcd.is_guard_page(guard).unwrap());
+        assert!(!gcd.is_guard_page(base + length).unwrap());
+        gcd.set_memory_space_capabilities(base + UEFI_PAGE_SIZE, UEFI_PAGE_SIZE, descriptor.capabilities).unwrap();
+        assert_eq!(
+            gcd.allocate_memory_space(
+                AllocateType::Address(base),
+                GcdMemoryType::SystemMemory,
+                UEFI_PAGE_SHIFT,
+                length,
+                protocol_db::EFI_BOOT_SERVICES_DATA_ALLOCATOR_HANDLE,
+                None,
+            ),
+            Ok(base)
+        );
+        assert!(gcd.is_guard_page(guard).unwrap());
+        assert!(gcd.is_guard_page(base + length).unwrap());
+        gcd.free_memory_space(base, length).unwrap();
+    });
+}
+
+#[test]
+fn test_gcd_page_guard_exact_ownership_override() {
+    with_locked_state(|| {
+        let gcd = SpinLockedGcd::new(None);
+        init_gcd_growth_test(&gcd);
+        let mut memory = gcd.memory.checked_lock().unwrap();
+        let owner = protocol_db::EFI_BOOT_SERVICES_DATA_ALLOCATOR_HANDLE;
+        let base = memory
+            .allocate_guarded_memory_space(AllocateType::TopDown(None), UEFI_PAGE_SHIFT, UEFI_PAGE_SIZE, owner, None)
+            .unwrap();
+        memory
+            .set_memory_space_attributes(base, UEFI_PAGE_SIZE, efi::MEMORY_WB | efi::MEMORY_RP | efi::MEMORY_XP)
+            .unwrap();
+        memory.free_memory_space(base, UEFI_PAGE_SIZE, MemoryStateTransition::FreePreservingOwnership).unwrap();
+        let other_owner = protocol_db::EFI_LOADER_DATA_ALLOCATOR_HANDLE;
+        assert_eq!(
+            memory
+                .allocate_guarded_memory_space(
+                    AllocateType::Address(base),
+                    UEFI_PAGE_SHIFT,
+                    UEFI_PAGE_SIZE,
+                    other_owner,
+                    None
+                )
+                .unwrap(),
+            base
+        );
+        memory.free_memory_space(base, UEFI_PAGE_SIZE, MemoryStateTransition::Free).unwrap();
+    });
+}
+
+#[test]
+fn test_gcd_page_guard_invalid_requests_and_locked_memory() {
+    with_locked_state(|| {
+        let gcd = SpinLockedGcd::new(None);
+        let owner = protocol_db::EFI_BOOT_SERVICES_DATA_ALLOCATOR_HANDLE;
+        assert_eq!(
+            gcd.memory.checked_lock().unwrap().allocate_guarded_memory_space(
+                AllocateType::TopDown(None),
+                UEFI_PAGE_SHIFT,
+                UEFI_PAGE_SIZE,
+                owner,
+                None
+            ),
+            Err(EfiError::NotReady)
+        );
+        init_gcd_growth_test(&gcd);
+        let mut memory = gcd.memory.checked_lock().unwrap();
+        let before = copy_memory_block(&memory);
+        for (strategy, alignment, length, handle) in [
+            (AllocateType::TopDown(None), UEFI_PAGE_SHIFT, 0, owner),
+            (AllocateType::TopDown(None), UEFI_PAGE_SHIFT, 1, owner),
+            (AllocateType::TopDown(None), usize::MAX, UEFI_PAGE_SIZE, owner),
+            (AllocateType::TopDown(None), UEFI_PAGE_SHIFT, UEFI_PAGE_SIZE, ptr::null_mut()),
+            (AllocateType::Address(1), UEFI_PAGE_SHIFT, UEFI_PAGE_SIZE, owner),
+        ] {
+            assert_eq!(
+                memory.allocate_guarded_memory_space(strategy, alignment, length, handle, None),
+                Err(EfiError::InvalidParameter)
+            );
+        }
+        for strategy in [
+            AllocateType::Address(0),
+            AllocateType::Address(usize::MAX & !UEFI_PAGE_MASK),
+            AllocateType::BottomUp(Some(0)),
+            AllocateType::TopDown(Some(0)),
+        ] {
+            assert_eq!(
+                memory.allocate_guarded_memory_space(strategy, UEFI_PAGE_SHIFT, UEFI_PAGE_SIZE, owner, None),
+                Err(EfiError::NotFound)
+            );
+        }
+        assert_eq!(
+            memory.allocate_guarded_memory_space(
+                AllocateType::TopDown(None),
+                UEFI_PAGE_SHIFT,
+                usize::MAX & !UEFI_PAGE_MASK,
+                owner,
+                None
+            ),
+            Err(EfiError::OutOfResources)
+        );
+        assert_eq!(before, copy_memory_block(&memory));
+        memory.lock_memory_space();
+        assert_eq!(
+            memory.allocate_guarded_memory_space(
+                AllocateType::TopDown(None),
+                UEFI_PAGE_SHIFT,
+                UEFI_PAGE_SIZE,
+                owner,
+                None
+            ),
+            Err(EfiError::AccessDenied)
+        );
+    });
+}
+
+#[test]
+fn test_gcd_page_guard_descriptor_growth_and_unavailable_paging() {
+    with_locked_state(|| {
+        let gcd = SpinLockedGcd::new(None);
+        init_gcd_growth_test(&gcd);
+        gcd.enable_page_guard(true);
+        assert_eq!(
+            gcd.allocate_memory_space(
+                AllocateType::TopDown(None),
+                GcdMemoryType::SystemMemory,
+                UEFI_PAGE_SHIFT,
+                UEFI_PAGE_SIZE,
+                protocol_db::EFI_BOOT_SERVICES_DATA_ALLOCATOR_HANDLE,
+                None
+            ),
+            Err(EfiError::NotReady)
+        );
+        let table = Rc::new(RefCell::new(MockPageTable::new()));
+        gcd.add_test_page_table(Box::new(MockPageTableWrapper::new(Rc::clone(&table))));
+        fill_gcd_descriptor_reserve(&gcd);
+        let capacity = gcd.memory.checked_lock().unwrap().memory_blocks.capacity();
+        let base = gcd
+            .allocate_memory_space(
+                AllocateType::TopDown(None),
+                GcdMemoryType::SystemMemory,
+                UEFI_PAGE_SHIFT,
+                UEFI_PAGE_SIZE,
+                protocol_db::EFI_BOOT_SERVICES_DATA_ALLOCATOR_HANDLE,
+                None,
+            )
+            .unwrap();
+        assert!(gcd.is_guard_page(base - UEFI_PAGE_SIZE).unwrap());
+        assert!(gcd.memory.checked_lock().unwrap().memory_blocks.capacity() > capacity);
+        gcd.free_memory_space(base, UEFI_PAGE_SIZE).unwrap();
+    });
+}
+
+#[test]
+fn test_gcd_page_guard_protection_failures_release_reservation() {
+    with_locked_state(|| {
+        for fail_unmap in [false, true] {
+            let gcd = SpinLockedGcd::new(None);
+            init_gcd_growth_test(&gcd);
+            let table = Rc::new(RefCell::new(MockPageTable::new()));
+            if fail_unmap {
+                table.borrow_mut().fail_next_unmap_memory_region(PagingError::OutOfResources);
+            } else {
+                table.borrow_mut().fail_next_map_memory_region(PagingError::OutOfResources);
+            }
+            gcd.add_test_page_table(Box::new(MockPageTableWrapper::new(Rc::clone(&table))));
+            gcd.enable_page_guard(true);
+            let before = copy_memory_block(&gcd.memory.checked_lock().unwrap());
+            assert!(
+                gcd.allocate_memory_space(
+                    AllocateType::TopDown(None),
+                    GcdMemoryType::SystemMemory,
+                    UEFI_PAGE_SHIFT,
+                    UEFI_PAGE_SIZE,
+                    protocol_db::EFI_BOOT_SERVICES_DATA_ALLOCATOR_HANDLE,
+                    None
+                )
+                .is_err()
+            );
+            assert_eq!(before, copy_memory_block(&gcd.memory.checked_lock().unwrap()));
+        }
+    });
+}
+
+#[test]
+fn test_gcd_page_guard_all_system_memory_owners_and_internal_paging() {
+    with_locked_state(|| {
+        let gcd = SpinLockedGcd::new(None);
+        init_gcd_growth_test(&gcd);
+        let table = Rc::new(RefCell::new(MockPageTable::new()));
+        gcd.add_test_page_table(Box::new(MockPageTableWrapper::new(Rc::clone(&table))));
+        gcd.enable_page_guard(true);
+        for owner in [
+            protocol_db::EFI_RUNTIME_SERVICES_DATA_ALLOCATOR_HANDLE,
+            protocol_db::EFI_RUNTIME_SERVICES_CODE_ALLOCATOR_HANDLE,
+            0x1234 as efi::Handle,
+        ] {
+            let base = gcd
+                .allocate_memory_space(
+                    AllocateType::TopDown(None),
+                    GcdMemoryType::SystemMemory,
+                    UEFI_PAGE_SHIFT,
+                    UEFI_PAGE_SIZE,
+                    owner,
+                    None,
+                )
+                .unwrap();
+            assert!(!gcd.is_guard_page(base).unwrap());
+            assert!(gcd.is_guard_page(base - UEFI_PAGE_SIZE).unwrap());
+            assert!(gcd.is_guard_page(base + UEFI_PAGE_SIZE).unwrap());
+            let memory = gcd.memory.checked_lock().unwrap();
+            let index = memory.memory_blocks.get_closest_idx(&(base as u64)).unwrap();
+            assert!(matches!(memory.memory_blocks.get_with_idx(index), Some(MemoryBlock::Guarded(..))));
+        }
+        let mut paging = PagingAllocator::new(&gcd);
+        assert!(paging.allocate_page(UEFI_PAGE_SIZE as u64, UEFI_PAGE_SIZE as u64, false).is_ok());
+    });
+}
+
+#[test]
+fn test_gcd_page_guard_partial_free_reuse_and_ownership() {
+    with_locked_state(|| {
+        let gcd = SpinLockedGcd::new(None);
+        init_gcd_growth_test(&gcd);
+        let mut memory = gcd.memory.checked_lock().unwrap();
+        let owner = protocol_db::EFI_BOOT_SERVICES_DATA_ALLOCATOR_HANDLE;
+        let base = memory
+            .allocate_guarded_memory_space(
+                AllocateType::TopDown(None),
+                UEFI_PAGE_SHIFT,
+                7 * UEFI_PAGE_SIZE,
+                owner,
+                None,
+            )
+            .unwrap();
+        memory
+            .free_memory_space(
+                base + UEFI_PAGE_SIZE,
+                5 * UEFI_PAGE_SIZE,
+                MemoryStateTransition::FreePreservingOwnership,
+            )
+            .unwrap();
+        let nested = memory
+            .allocate_guarded_memory_space(
+                AllocateType::Address(base + 3 * UEFI_PAGE_SIZE),
+                UEFI_PAGE_SHIFT,
+                UEFI_PAGE_SIZE,
+                owner,
+                None,
+            )
+            .unwrap();
+        memory.free_memory_space(base, UEFI_PAGE_SIZE, MemoryStateTransition::FreePreservingOwnership).unwrap();
+        memory
+            .free_memory_space(
+                base + 6 * UEFI_PAGE_SIZE,
+                UEFI_PAGE_SIZE,
+                MemoryStateTransition::FreePreservingOwnership,
+            )
+            .unwrap();
+        for address in [base - UEFI_PAGE_SIZE, base + 7 * UEFI_PAGE_SIZE] {
+            let descriptor =
+                memory.get_memory_descriptor_for_address(address as u64, |_, allocated| !allocated).unwrap();
+            assert_eq!(descriptor.image_handle, owner);
+        }
+        let index = memory.memory_blocks.get_closest_idx(&((nested - UEFI_PAGE_SIZE) as u64)).unwrap();
+        assert!(matches!(memory.memory_blocks.get_with_idx(index), Some(MemoryBlock::Guard(..))));
+        memory.free_memory_space(nested, UEFI_PAGE_SIZE, MemoryStateTransition::FreePreservingOwnership).unwrap();
+        assert!(memory.get_memory_descriptor_for_address(nested as u64, |_, allocated| !allocated).is_ok());
     });
 }
 
@@ -806,7 +1620,7 @@ fn test_add_memory_space_state() {
                         assert_eq!(0, md.image_handle as usize);
                         assert_eq!(0, md.device_handle as usize);
                     }
-                    MemoryBlock::Allocated(_) => panic!("Add should keep the block unallocated"),
+                    _ => panic!("Add should keep the block unallocated"),
                 }
             }
             Err(e) => panic!("{e:?}"),
@@ -1032,7 +1846,7 @@ fn test_remove_memory_space_state() {
                         assert_eq!(0, md.image_handle as usize);
                         assert_eq!(0, md.device_handle as usize);
                     }
-                    MemoryBlock::Allocated(_) => panic!("remove should keep the block unallocated"),
+                    _ => panic!("remove should keep the block unallocated"),
                 }
             }
             Err(e) => panic!("{e:?}"),
@@ -2601,6 +3415,38 @@ fn test_spin_locked_gcd_debug_and_display() {
 
         // Ensure Display doesn't panic
         let _ = format!("{GCD}");
+    });
+}
+
+#[test]
+fn test_gcd_page_guard_display_device_handle() {
+    with_locked_state(|| {
+        let gcd = SpinLockedGcd::new(None);
+        init_gcd_growth_test(&gcd);
+        let mut memory = gcd.memory.checked_lock().unwrap();
+        let device_handle = 0x1234 as efi::Handle;
+        let base = memory
+            .allocate_guarded_memory_space(
+                AllocateType::BottomUp(None),
+                UEFI_PAGE_SHIFT,
+                UEFI_PAGE_SIZE,
+                protocol_db::EFI_BOOT_SERVICES_DATA_ALLOCATOR_HANDLE,
+                Some(device_handle),
+            )
+            .unwrap();
+        let display = format!("{memory}");
+        assert_eq!(display.lines().filter(|line| line.trim_end().ends_with("GUARD")).count(), 2);
+        for (address, expected) in [
+            (base - UEFI_PAGE_SIZE, "GUARD".to_string()),
+            (base, format!("{device_handle:016x?}")),
+            (base + UEFI_PAGE_SIZE, "GUARD".to_string()),
+        ] {
+            let range = format!("{address:016x?}-");
+            let row = display.lines().find(|line| line.contains(&range)).unwrap();
+            assert_eq!(row.split_whitespace().last(), Some(expected.as_str()));
+            let descriptor = memory.get_memory_descriptor_for_address(address as u64, |_, _| true).unwrap();
+            assert_eq!(descriptor.device_handle, device_handle);
+        }
     });
 }
 

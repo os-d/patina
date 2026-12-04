@@ -262,6 +262,11 @@ impl MemoryProtectionPolicy {
         }
     }
 
+    /// Marks guard pages read-protected and execute-protected while preserving cache attributes.
+    pub(crate) const fn apply_guarded_page_attributes(attributes: u64) -> u64 {
+        (attributes & efi::CACHE_ATTRIBUTE_MASK) | efi::MEMORY_RP | efi::MEMORY_XP
+    }
+
     /// Rule: Page 0 should be unmapped to catch null pointer dereferences. Cache attributes should be preserved.
     ///
     /// Arguments
@@ -354,7 +359,7 @@ impl MemoryProtectionPolicy {
                     })
                 {
                     // if the legacy region is not system memory, we should not map it
-                    if descriptor.memory_type == GcdMemoryType::SystemMemory {
+                    if descriptor.memory_type == GcdMemoryType::SystemMemory && !gcd.is_guard_page(address)? {
                         size = ((descriptor.base_address + descriptor.length).min(LEGACY_BIOS_WB_ADDRESS as u64)
                             - address as u64) as usize;
 
@@ -1056,6 +1061,17 @@ mod tests {
     }
 
     #[test]
+    fn test_memory_protection_policy_apply_guarded_page_attributes() {
+        for cache_attributes in [0, efi::MEMORY_WB, efi::MEMORY_UC, efi::MEMORY_WT, efi::MEMORY_WC] {
+            let attributes = cache_attributes | efi::MEMORY_RO | efi::MEMORY_RUNTIME;
+            assert_eq!(
+                MemoryProtectionPolicy::apply_guarded_page_attributes(attributes),
+                cache_attributes | efi::MEMORY_RP | efi::MEMORY_XP
+            );
+        }
+    }
+
+    #[test]
     fn test_memory_protection_policy_apply_null_page_policy() {
         let attributes = efi::MEMORY_WB | efi::MEMORY_RO;
         let result = MemoryProtectionPolicy::apply_null_page_policy(attributes);
@@ -1073,6 +1089,68 @@ mod tests {
 
     #[test]
     #[cfg(feature = "compatibility_mode_allowed")]
+    fn test_activate_compatibility_mode_preserves_page_guards() {
+        use crate::{
+            allocator,
+            test_support::{MockPageTable, MockPageTableWrapper},
+        };
+        use std::{cell::RefCell, rc::Rc};
+
+        with_locked_state(|| {
+            GCD.init(48, 16);
+            let memory_size = (spin_locked_gcd::MEMORY_BLOCK_SLICE_SIZE * 10).max(4 * 1024 * 1024);
+            // SAFETY: Test-owned RAM backs the GCD; the disjoint low-memory resource is only modeled, never accessed.
+            unsafe {
+                let memory = test_support::get_memory(memory_size);
+                GCD.init_memory_blocks(
+                    GcdMemoryType::SystemMemory,
+                    memory.as_ptr() as usize,
+                    memory_size,
+                    efi::MEMORY_WB,
+                    efi::CACHE_ATTRIBUTE_MASK | efi::MEMORY_ACCESS_MASK,
+                )
+                .unwrap();
+                GCD.add_memory_space(
+                    GcdMemoryType::SystemMemory,
+                    0x1000,
+                    0x90000,
+                    efi::CACHE_ATTRIBUTE_MASK | efi::MEMORY_ACCESS_MASK,
+                )
+                .unwrap();
+            }
+            let table = Rc::new(RefCell::new(MockPageTable::new()));
+            GCD.add_test_page_table(Box::new(MockPageTableWrapper::new(Rc::clone(&table))));
+            GCD.enable_page_guard(true);
+            let low_image = GCD
+                .allocate_memory_space(
+                    AllocateType::Address(0x20000),
+                    GcdMemoryType::SystemMemory,
+                    patina::UEFI_PAGE_SHIFT,
+                    UEFI_PAGE_SIZE,
+                    crate::protocol_db::EFI_LOADER_CODE_ALLOCATOR_HANDLE,
+                    None,
+                )
+                .unwrap();
+            let pool = allocator::core_allocate_pool(efi::LOADER_DATA, 2 * UEFI_PAGE_SIZE).unwrap();
+            MemoryProtectionPolicy::activate_compatibility_mode(&GCD, low_image, 1, "guarded.efi").unwrap();
+            for address in [low_image - UEFI_PAGE_SIZE, low_image + UEFI_PAGE_SIZE] {
+                assert!(GCD.is_guard_page(address).unwrap());
+                let descriptor = GCD.get_memory_descriptor_for_address(address as u64, |_, _| true).unwrap();
+                assert_ne!(descriptor.attributes & efi::MEMORY_RP, 0);
+                assert!(
+                    !table
+                        .borrow()
+                        .get_current_mappings()
+                        .iter()
+                        .any(|(base, len, _)| { *base <= address as u64 && (address as u64) < base + len })
+                );
+            }
+            assert!(!pool.is_null());
+        });
+    }
+
+    #[test]
+    #[cfg(feature = "compatibility_mode_allowed")]
     fn test_activate_compatibility_mode_preserves_non_loader_attributes() {
         use crate::allocator;
         use crate::test_support::{MockPageTable, MockPageTableWrapper};
@@ -1080,15 +1158,16 @@ mod tests {
 
         with_locked_state(|| {
             GCD.init(48, 16);
+            let memory_size = (spin_locked_gcd::MEMORY_BLOCK_SLICE_SIZE * 10).max(4 * 1024 * 1024);
             // SAFETY: The test buffer provides backing storage for the GCD memory blocks.
-            let mem = unsafe { test_support::get_memory(spin_locked_gcd::MEMORY_BLOCK_SLICE_SIZE * 10) };
+            let mem = unsafe { test_support::get_memory(memory_size) };
             let address = align_up(mem.as_ptr() as usize, UEFI_PAGE_SIZE).unwrap();
             // SAFETY: The aligned address and length refer to test-owned storage for initializing the GCD.
             unsafe {
                 GCD.init_memory_blocks(
                     GcdMemoryType::SystemMemory,
                     address,
-                    spin_locked_gcd::MEMORY_BLOCK_SLICE_SIZE * 10,
+                    memory_size,
                     efi::MEMORY_WB,
                     efi::CACHE_ATTRIBUTE_MASK | efi::MEMORY_ACCESS_MASK,
                 )
@@ -1164,14 +1243,15 @@ mod tests {
 
         with_locked_state(|| {
             GCD.init(48, 16);
+            let memory_size = (spin_locked_gcd::MEMORY_BLOCK_SLICE_SIZE * 10).max(4 * 1024 * 1024);
             // SAFETY: The test buffer backs the aligned GCD memory blocks; the legacy range is only modeled.
             unsafe {
-                let mem = test_support::get_memory(spin_locked_gcd::MEMORY_BLOCK_SLICE_SIZE * 10);
+                let mem = test_support::get_memory(memory_size);
                 let address = align_up(mem.as_ptr() as usize, UEFI_PAGE_SIZE).unwrap();
                 GCD.init_memory_blocks(
                     GcdMemoryType::SystemMemory,
                     address,
-                    spin_locked_gcd::MEMORY_BLOCK_SLICE_SIZE * 10,
+                    memory_size,
                     efi::MEMORY_WB,
                     efi::CACHE_ATTRIBUTE_MASK | efi::MEMORY_ACCESS_MASK,
                 )

@@ -196,9 +196,18 @@ pub trait MemoryInfo {
     /// This should only be used as a workaround in environments where address width bugs exist in uncontrollable
     /// dependent software. For example, when booting to an OS that erroneously stores UEFI allocated addresses
     /// greater than 32-bits in a 32-bit variable.
-    #[inline(always)]
     fn prioritize_32_bit_memory() -> bool {
         false
+    }
+
+    /// Returns whether page guard and pool guard are enabled. Both default to false.
+    ///
+    /// Page guard reserves inaccessible pages around new system-memory allocations of every EFI memory type.
+    /// Internal paging and descriptor storage are exempt. Runtime allocations and their guards persist into the OS.
+    /// Partial frees retain the original outer guards until all pages of that allocation are freed.
+    /// Pool guard is not yet implemented.
+    fn page_and_pool_guard_enabled() -> (bool, bool) {
+        (false, false)
     }
 }
 
@@ -637,6 +646,11 @@ impl<P: PlatformInfo> Core<P> {
 
         allocator::install_memory_services(st);
         gcd::init_paging(self.hob_list());
+        let (page_guard, pool_guard) = P::MemoryInfo::page_and_pool_guard_enabled();
+        GCD.enable_page_guard(page_guard);
+        if pool_guard {
+            log::warn!("Pool guard is not implemented; only the page guard setting will be applied");
+        }
         events::init_events_support(st);
         protocols::init_protocol_support(st);
         misc_boot_services::init_misc_boot_services_support(st);
