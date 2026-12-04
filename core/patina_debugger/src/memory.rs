@@ -7,6 +7,7 @@
 //! SPDX-License-Identifier: Apache-2.0
 //!
 
+use core::num::NonZeroUsize;
 use core::{
     ptr,
     sync::atomic::{AtomicBool, Ordering},
@@ -85,12 +86,14 @@ pub fn write_memory<Arch: DebuggerArch>(address: u64, buffer: &[u8]) -> Result<(
         // Check that this page is writable before writing. If it is not, then temporarily
         // modify the page table to allow writing.
         let attributes = page_table
-            .query_memory_region(page, PAGE_SIZE)
+            .query_memory_region(page, NonZeroUsize::MIN)
             .map_err(|_| ())
             .expect("Unexpected failure on address that was already checked.");
 
         if attributes.contains(MemoryAttributes::ReadOnly) {
-            page_table.map_memory_region(page, PAGE_SIZE, attributes & !MemoryAttributes::ReadOnly).map_err(|_| ())?;
+            page_table
+                .map_memory_region(page, NonZeroUsize::MIN, attributes & !MemoryAttributes::ReadOnly)
+                .map_err(|_| ())?;
         }
 
         let ptr = current as *mut u8;
@@ -103,7 +106,7 @@ pub fn write_memory<Arch: DebuggerArch>(address: u64, buffer: &[u8]) -> Result<(
             // Restore the original page attributes. Panic if this fails as the
             // debugger should not allow the system to continue if it's state cannot be restored.
             page_table
-                .map_memory_region(page, PAGE_SIZE, attributes)
+                .map_memory_region(page, NonZeroUsize::MIN, attributes)
                 .expect("Failed to restore page table attributes!");
         }
 
@@ -144,7 +147,7 @@ fn check_paging_range<P: PatinaPageTable>(page_table: &P, start_address: u64, le
     // start_address + length - 1. This avoids overflow in the self map case
     let mut page = start_address & PAGE_MASK;
     while page <= start_address + (length - 1) as u64 {
-        let res = page_table.query_memory_region(page, PAGE_SIZE);
+        let res = page_table.query_memory_region(page, NonZeroUsize::MIN);
         let valid = match res {
             Ok(attributes) => {
                 !attributes.contains(MemoryAttributes::ReadProtect)
@@ -188,19 +191,19 @@ mod tests {
         pub MemPageTable {}
 
         impl PatinaPageTable for MemPageTable {
-            fn map_memory_region(&mut self, address: u64, size: u64, attributes: MemoryAttributes) -> Result<(), PagingError>;
+            fn map_memory_region(&mut self, address: u64, page_count: NonZeroUsize, attributes: MemoryAttributes) -> Result<(), PagingError>;
             fn map_aliased_memory_region(
                 &mut self,
                 virtual_address: u64,
                 physical_address: u64,
-                size: u64,
+                page_count: NonZeroUsize,
                 attributes: MemoryAttributes,
             ) -> Result<(), PagingError>;
-            fn unmap_memory_region(&mut self, address: u64, size: u64) -> Result<(), PagingError>;
+            fn unmap_memory_region(&mut self, address: u64, page_count: NonZeroUsize) -> Result<(), PagingError>;
             fn install_page_table(&mut self) -> Result<(), PagingError>;
-            fn query_memory_region(&self, address: u64, size: u64) -> Result<MemoryAttributes, (PagingError, Option<MemoryAttributes>)>;
+            fn query_memory_region(&self, address: u64, page_count: NonZeroUsize) -> Result<MemoryAttributes, (PagingError, Option<MemoryAttributes>)>;
             fn cache_attribute_source(&self) -> CacheAttributeSource;
-            fn dump_page_tables(&self, address: u64, size: u64) -> Result<(), PagingError>;
+            fn dump_page_tables(&self, address: u64, page_count: NonZeroUsize) -> Result<(), PagingError>;
             fn handle_cacheability_change(
                 &self,
                 address: u64,

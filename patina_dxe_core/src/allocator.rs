@@ -1229,15 +1229,17 @@ fn process_hob_allocations(hob_list: &HobList) {
                         }
                         // for all other memory types, we can allocate it directly in the GCD
                         // because they are not managed by the allocators
-                        _ => GCD
-                            .allocate_memory_space(
-                                AllocationStrategy::Address(desc.memory_base_address as usize),
-                                gcd_desc.memory_type,
-                                0,
-                                desc.memory_length as usize,
-                                protocol_db::DXE_CORE_HANDLE,
-                                None,
-                            )
+                        _ => crate::gcd::nonzero_page_count_from_size(desc.memory_length as usize)
+                            .and_then(|page_count| {
+                                GCD.allocate_memory_space(
+                                    AllocationStrategy::Address(desc.memory_base_address as usize),
+                                    gcd_desc.memory_type,
+                                    0,
+                                    page_count,
+                                    protocol_db::DXE_CORE_HANDLE,
+                                    None,
+                                )
+                            })
                             .map(|address| address as efi::PhysicalAddress),
                     };
 
@@ -1416,6 +1418,9 @@ fn allocate_contiguous_bin_range(memory_type_info: &[EFiMemoryTypeInformation]) 
     log::info!(target: "memory_bin", "No PEI bin region found. Allocating a contiguous bin range from the GCD.");
 
     let alloc_size = MemoryBinManager::contiguous_alloc_size(memory_type_info)?;
+    let page_count = crate::gcd::nonzero_page_count_from_size(alloc_size)
+        .inspect_err(|err| log::error!("Invalid contiguous bin allocation size {alloc_size:#x}: {err:?}"))
+        .ok()?;
     let max_granularity = MemoryBinManager::max_granularity(memory_type_info);
     let align_shift = max_granularity.trailing_zeros() as usize;
 
@@ -1429,7 +1434,7 @@ fn allocate_contiguous_bin_range(memory_type_info: &[EFiMemoryTypeInformation]) 
             DEFAULT_ALLOCATION_STRATEGY,
             GcdMemoryType::SystemMemory,
             align_shift,
-            alloc_size,
+            page_count,
             temp_handle,
             None,
         )
@@ -1442,7 +1447,7 @@ fn allocate_contiguous_bin_range(memory_type_info: &[EFiMemoryTypeInformation]) 
         .ok()?;
 
     // Free the block so reserve_bin_ranges can re-claim per-type ownership.
-    let _ = GCD.free_memory_space(addr, alloc_size);
+    let _ = GCD.free_memory_space(addr, page_count);
 
     Some((addr as efi::PhysicalAddress, alloc_size as u64))
 }
@@ -1586,16 +1591,20 @@ fn reserve_bin_ranges() {
                 // ownership preservation. This allocates the pages with the bin type's allocator
                 // handle, then frees them while retaining the handle so other allocators cannot
                 // expand into these pages.
-                match GCD.allocate_memory_space(
-                    AllocationStrategy::Address(block_start as usize),
-                    GcdMemoryType::SystemMemory,
-                    0,
-                    block_len,
-                    handle,
-                    None,
-                ) {
+                match crate::gcd::nonzero_page_count_from_size(block_len).and_then(|page_count| {
+                    GCD.allocate_memory_space(
+                        AllocationStrategy::Address(block_start as usize),
+                        GcdMemoryType::SystemMemory,
+                        0,
+                        page_count,
+                        handle,
+                        None,
+                    )
+                }) {
                     Ok(_) => {
-                        if let Err(err) = GCD.free_memory_space_preserving_ownership(block_start as usize, block_len) {
+                        if let Err(err) = crate::gcd::nonzero_page_count_from_size(block_len).and_then(|page_count| {
+                            GCD.free_memory_space_preserving_ownership(block_start as usize, page_count)
+                        }) {
                             log::error!(
                                 target: "memory_bin",
                                 "Failed to free-with-ownership bin pages at {block_start:#X}: {err:?}"
@@ -2246,12 +2255,14 @@ mod tests {
                     DEFAULT_ALLOCATION_STRATEGY,
                     GcdMemoryType::SystemMemory,
                     patina::UEFI_PAGE_SHIFT,
-                    fv_len,
+                    crate::gcd::nonzero_page_count_from_size(fv_len).unwrap(),
                     protocol_db::DXE_CORE_HANDLE,
                     None,
                 )
                 .expect("Failed to reserve system memory for the FV region");
-            GCD.free_memory_space(fv_base, fv_len).expect("Failed to free the FV region back to the GCD");
+            crate::gcd::nonzero_page_count_from_size(fv_len)
+                .and_then(|page_count| GCD.free_memory_space(fv_base, page_count))
+                .expect("Failed to free the FV region back to the GCD");
 
             // Confirm the region is free system memory before processing the FV HOB.
             let desc = GCD

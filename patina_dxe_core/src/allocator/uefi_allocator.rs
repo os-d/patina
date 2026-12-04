@@ -332,14 +332,17 @@ mod tests {
         let base = unsafe { System.alloc(layout) as u64 };
         // SAFETY: init_memory_blocks uses the test backing allocation.
         unsafe {
-            gcd.init_memory_blocks(
-                dxe_services::GcdMemoryType::SystemMemory,
-                base as usize,
-                size,
-                efi::MEMORY_WB,
-                efi::MEMORY_WB,
-            )
-            .unwrap();
+            crate::gcd::nonzero_page_count_from_size(size)
+                .and_then(|page_count| {
+                    gcd.init_memory_blocks(
+                        dxe_services::GcdMemoryType::SystemMemory,
+                        base as usize,
+                        page_count,
+                        efi::MEMORY_WB,
+                        efi::MEMORY_WB,
+                    )
+                })
+                .unwrap();
         }
         base
     }
@@ -700,12 +703,14 @@ mod tests {
                 DEFAULT_ALLOCATION_STRATEGY,
                 dxe_services::GcdMemoryType::SystemMemory,
                 page_shift_from_alignment(granularity).unwrap(),
-                size,
+                crate::gcd::nonzero_page_count_from_size(size).unwrap(),
                 allocator.handle(),
                 None,
             )
             .unwrap();
-        gcd.free_memory_space_preserving_ownership(addr, size).unwrap();
+        crate::gcd::nonzero_page_count_from_size((size) as usize)
+            .and_then(|page_count| gcd.free_memory_space_preserving_ownership(addr, page_count))
+            .unwrap();
         let range = addr as efi::PhysicalAddress..(addr + size) as efi::PhysicalAddress;
         allocator.set_reserved_range(range.clone()).unwrap();
         range

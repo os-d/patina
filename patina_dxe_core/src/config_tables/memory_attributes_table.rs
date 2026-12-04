@@ -356,8 +356,10 @@ mod tests {
                 let len = page_count * UEFI_PAGE_SIZE;
                 // ignore failures here, we can't set attributes in the actual page table here, but the GCD will
                 // get updated
-                let _ = core_set_memory_space_capabilities(address, len as u64, u64::MAX);
-                let _ = core_set_memory_space_attributes(address, len as u64, page_type.1);
+                let _ = crate::gcd::nonzero_page_count_from_size((len as u64) as usize)
+                    .and_then(|page_count| core_set_memory_space_capabilities(address, page_count, u64::MAX));
+                let _ = crate::gcd::page_count_from_size((len as u64) as usize)
+                    .and_then(|page_count| core_set_memory_space_attributes(address, page_count, page_type.1));
             }
 
             // before we create the MAT, we expect MEMORY_ATTRIBUTES_TABLE to be None

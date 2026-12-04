@@ -10,7 +10,7 @@
 //! SPDX-License-Identifier: Apache-2.0
 //!
 
-use core::arch::global_asm;
+use core::{arch::global_asm, num::NonZeroUsize};
 
 use patina::{SIZE_1MB, UEFI_PAGE_SHIFT, UEFI_PAGE_SIZE, bit, error::EfiError, uefi_pages_to_size};
 
@@ -183,8 +183,8 @@ fn prepare_with_state(page: &mut [u8], base: usize, cpu_state: CpuControl) -> Re
     Ok(())
 }
 
-pub(super) fn startup_vector(base: usize, length: usize) -> Result<u8, EfiError> {
-    if length != uefi_pages_to_size!(PAGE_COUNT) || !base.is_multiple_of(UEFI_PAGE_SIZE) {
+pub(super) fn startup_vector(base: usize, page_count: NonZeroUsize) -> Result<u8, EfiError> {
+    if page_count.get() != PAGE_COUNT || !base.is_multiple_of(UEFI_PAGE_SIZE) {
         return Err(EfiError::InvalidParameter);
     }
     u8::try_from(base >> UEFI_PAGE_SHIFT).map_err(|_| EfiError::InvalidParameter)
@@ -262,9 +262,9 @@ mod tests {
 
         assert_eq!(prepare_with_state(&mut page.0, 1, cpu_state()), Err(EfiError::InvalidParameter));
         assert_eq!(prepare_with_state(&mut page.0, SIZE_1MB, cpu_state()), Err(EfiError::InvalidParameter));
-        assert_eq!(startup_vector(0x8_000, UEFI_PAGE_SIZE), Ok(8));
-        assert_eq!(startup_vector(1, UEFI_PAGE_SIZE), Err(EfiError::InvalidParameter));
-        assert_eq!(startup_vector(0x8_000, UEFI_PAGE_SIZE - 1), Err(EfiError::InvalidParameter));
-        assert_eq!(startup_vector(SIZE_1MB, UEFI_PAGE_SIZE), Err(EfiError::InvalidParameter));
+        assert_eq!(startup_vector(0x8_000, NonZeroUsize::MIN), Ok(8));
+        assert_eq!(startup_vector(1, NonZeroUsize::MIN), Err(EfiError::InvalidParameter));
+        assert_eq!(startup_vector(0x8_000, NonZeroUsize::new(2).unwrap()), Err(EfiError::InvalidParameter));
+        assert_eq!(startup_vector(SIZE_1MB, NonZeroUsize::MIN), Err(EfiError::InvalidParameter));
     }
 }

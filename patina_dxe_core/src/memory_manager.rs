@@ -163,12 +163,11 @@ impl MemoryManager for CoreMemoryManager {
                 new_attributes |= cache_attributes;
             }
 
-            dxe_services::core_set_memory_space_attributes(
-                current_range.start,
-                current_range.end - current_range.start,
-                new_attributes,
-            )
-            .map_err(|_| MemoryError::InternalError)?;
+            crate::gcd::page_count_from_size((current_range.end - current_range.start) as usize)
+                .and_then(|page_count| {
+                    dxe_services::core_set_memory_space_attributes(current_range.start, page_count, new_attributes)
+                })
+                .map_err(|_| MemoryError::InternalError)?;
         }
 
         Ok(())

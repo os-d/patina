@@ -9,6 +9,7 @@
 //! SPDX-License-Identifier: Apache-2.0
 //!
 
+use core::num::NonZeroUsize;
 use patina::error::EfiError;
 #[cfg(target_arch = "x86_64")]
 use patina_mtrr::error::MtrrError;
@@ -141,7 +142,7 @@ pub trait PatinaPageTable {
     ///
     /// ## Arguments
     /// * `address` - The memory address to map. VA == PA
-    /// * `size` - The memory size to map.
+    /// * `page_count` - The nonzero number of 4 KiB pages to map.
     /// * `attributes` - The memory attributes to map. The acceptable
     ///   input will be `ExecuteProtect`, `ReadOnly`, as well as `Uncached`,
     ///   `WriteCombining`, `WriteThrough`, `Writeback`, `UncachedExport`
@@ -149,7 +150,12 @@ pub trait PatinaPageTable {
     ///
     /// ## Errors
     /// * Returns `Ok(())` if successful else `Err(PagingError)` if failed
-    fn map_memory_region(&mut self, address: u64, size: u64, attributes: MemoryAttributes) -> Result<(), PagingError>;
+    fn map_memory_region(
+        &mut self,
+        address: u64,
+        page_count: NonZeroUsize,
+        attributes: MemoryAttributes,
+    ) -> Result<(), PagingError>;
 
     /// Function to map the designated VA to the specified PA with the provided
     /// attributes. The requested memory region will be mapped with the specified
@@ -158,7 +164,7 @@ pub trait PatinaPageTable {
     /// ## Arguments
     /// * `va` - The virtual address to map.
     /// * `pa` - The physical address to map.
-    /// * `size` - The memory size to map.
+    /// * `page_count` - The nonzero number of 4 KiB pages to map.
     /// * `attributes` - The memory attributes to map. The acceptable
     ///   input will be `ExecuteProtect`, `ReadOnly`, as well as `Uncached`,
     ///   `WriteCombining`, `WriteThrough`, `Writeback`, `UncachedExport`
@@ -170,7 +176,7 @@ pub trait PatinaPageTable {
         &mut self,
         va: u64,
         pa: u64,
-        size: u64,
+        page_count: NonZeroUsize,
         attributes: MemoryAttributes,
     ) -> Result<(), PagingError>;
 
@@ -181,11 +187,11 @@ pub trait PatinaPageTable {
     ///
     /// ## Arguments
     /// * `address` - The memory address to unmap.
-    /// * `size` - The memory size to map.
+    /// * `page_count` - The nonzero number of 4 KiB pages to unmap.
     ///
     /// ## Errors
     /// * Returns `Ok(())` if successful else `Err(PagingError)` if failed
-    fn unmap_memory_region(&mut self, address: u64, size: u64) -> Result<(), PagingError>;
+    fn unmap_memory_region(&mut self, address: u64, page_count: NonZeroUsize) -> Result<(), PagingError>;
 
     /// Function to install the page table from this page table instance.
     ///
@@ -198,7 +204,7 @@ pub trait PatinaPageTable {
     ///
     /// ## Arguments
     /// * `address` - The memory address to query.
-    /// * `size` - The memory size to query.
+    /// * `page_count` - The nonzero number of 4 KiB pages to query.
     ///
     /// ## Returns
     ///   `Ok(MemoryAttributes)` - the attributes from the page table, combined with any cache
@@ -211,7 +217,7 @@ pub trait PatinaPageTable {
     fn query_memory_region(
         &self,
         address: u64,
-        size: u64,
+        page_count: NonZeroUsize,
     ) -> Result<MemoryAttributes, (PagingError, Option<MemoryAttributes>)>;
 
     /// Returns where the cache attributes of a memory region are maintained on this platform.
@@ -223,8 +229,8 @@ pub trait PatinaPageTable {
     ///
     /// ## Arguments
     /// * `address` - The memory address to map.
-    /// * `size` - The memory size to map.
-    fn dump_page_tables(&self, address: u64, size: u64) -> Result<(), PagingError>;
+    /// * `page_count` - The nonzero number of 4 KiB pages to dump.
+    fn dump_page_tables(&self, address: u64, page_count: NonZeroUsize) -> Result<(), PagingError>;
 
     /// Function to handle a change in the cacheability of a memory region.
     /// This function is called when the cacheability of a memory region changes.

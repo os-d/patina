@@ -226,7 +226,10 @@ mod isolated {
             self.allocator = None;
             let mut result = Ok(());
             for region in regions {
-                if GCD.free_memory_space(region.start, region.end - region.start).is_err() {
+                if crate::gcd::nonzero_page_count_from_size(region.end - region.start)
+                    .and_then(|page_count| GCD.free_memory_space(region.start, page_count))
+                    .is_err()
+                {
                     result = Err("Failed to release isolated allocator backing region");
                 }
             }

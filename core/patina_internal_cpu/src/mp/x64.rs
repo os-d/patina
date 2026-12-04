@@ -369,7 +369,10 @@ impl MpDispatcher for MpSupport {
         let bootstrap_page = bootstrap_allocation.leak_as_slice::<u8>();
         let bootstrap_base = bootstrap_page.as_mut_ptr();
         ap_bootstrap::prepare(bootstrap_page)?;
-        let startup_vector = ap_bootstrap::startup_vector(bootstrap_base as usize, bootstrap_page.len())?;
+        let startup_vector = ap_bootstrap::startup_vector(
+            bootstrap_base as usize,
+            NonZeroUsize::new(ap_bootstrap::PAGE_COUNT).expect("AP bootstrap includes code"),
+        )?;
         // SAFETY: The complete range is the bootstrap allocation initialized above.
         unsafe {
             memory_manager

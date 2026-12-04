@@ -435,7 +435,9 @@ impl PrivateImageData {
             }
 
             if let Err(status) =
-                dxe_services::core_set_memory_space_capabilities(section_base_addr, aligned_virtual_size, capabilities)
+                crate::gcd::nonzero_page_count_from_size((aligned_virtual_size) as usize).and_then(|page_count| {
+                    dxe_services::core_set_memory_space_capabilities(section_base_addr, page_count, capabilities)
+                })
             {
                 // even if we fail to set the capabilities, we should still try to set the attributes, who knows, maybe we
                 // will succeed
@@ -450,7 +452,7 @@ impl PrivateImageData {
                 "Applying image memory protections on {section_base_addr:#X} for len {aligned_virtual_size:#X} with attributes {attributes:#X}",
             );
 
-            dxe_services::core_set_memory_space_attributes(section_base_addr, aligned_virtual_size, attributes)
+            crate::gcd::page_count_from_size((aligned_virtual_size) as usize).and_then(|page_count| dxe_services::core_set_memory_space_attributes(section_base_addr, page_count, attributes))
                 .inspect_err(|status| {
                     log::error!(
                         "Failed to set GCD attributes for image section {section_base_addr:#X} with Status {status:#X?}",
@@ -710,9 +712,7 @@ mod dispatch {
 
             attributes = MemoryProtectionPolicy::apply_image_stack_guard_policy(attributes);
 
-            if let Err(err) =
-                dxe_services::core_set_memory_space_attributes(base_address, UEFI_PAGE_SIZE as u64, attributes)
-            {
+            if let Err(err) = dxe_services::core_set_memory_space_attributes(base_address, 1, attributes) {
                 log::error!("Failed to set memory space attributes for stack guard page: {err}");
                 // unfortunately, this needs to be commented out for now, because the tests have gotten too complex
                 // and need to be refactored to handle the page table
@@ -1443,11 +1443,9 @@ impl<P: super::PlatformInfo> super::PiDispatcher<P> {
                     dxe_services::core_get_memory_space_descriptor(buffer.as_ptr() as efi::PhysicalAddress)
                         .map_or(DEFAULT_CACHE_ATTR, |desc| desc.attributes & efi::CACHE_ATTRIBUTE_MASK);
 
-                match core_set_memory_space_attributes(
-                    buffer.as_ptr() as efi::PhysicalAddress,
-                    buffer.len() as u64,
-                    cache_attrs,
-                ) {
+                match crate::gcd::page_count_from_size((buffer.len() as u64) as usize).and_then(|page_count| {
+                    core_set_memory_space_attributes(buffer.as_ptr() as efi::PhysicalAddress, page_count, cache_attrs)
+                }) {
                     Ok(()) => {
                         // success, keep going
                     }

@@ -979,7 +979,9 @@ impl FixedSizeBlockAllocator {
                 gcd.memory_protection_policy
                     .apply_allocated_memory_protection_policy(descriptor.attributes, GcdMemoryType::SystemMemory)
             };
-            match gcd.set_memory_space_attributes(base, end - base, attributes) {
+            match crate::gcd::page_count_from_size((end - base) as usize)
+                .and_then(|page_count| gcd.set_memory_space_attributes(base, page_count, attributes))
+            {
                 Ok(()) | Err(EfiError::NotReady) => base = end,
                 Err(err) => return Err((err, base)),
             }
@@ -1004,7 +1006,6 @@ impl FixedSizeBlockAllocator {
         address: usize,
         pages: NonZeroUsize,
     ) -> Result<(), EfiError> {
-        let pages = pages.get();
         if !address.is_multiple_of(self.page_allocation_granularity) {
             return Err(EfiError::InvalidParameter);
         }
@@ -1023,14 +1024,12 @@ impl FixedSizeBlockAllocator {
         }
 
         if self.in_reserved_range(address as efi::PhysicalAddress) {
-            gcd.free_memory_space_preserving_ownership(address, uefi_pages_to_size!(pages)).map_err(
-                |err| match err {
-                    EfiError::NotFound | EfiError::AccessDenied => err,
-                    _ => EfiError::InvalidParameter,
-                },
-            )?;
+            gcd.free_memory_space_preserving_ownership(address, pages).map_err(|err| match err {
+                EfiError::NotFound | EfiError::AccessDenied => err,
+                _ => EfiError::InvalidParameter,
+            })?;
         } else {
-            gcd.free_memory_space(address, uefi_pages_to_size!(pages)).map_err(|err| match err {
+            gcd.free_memory_space(address, pages).map_err(|err| match err {
                 EfiError::NotFound | EfiError::AccessDenied => err,
                 _ => EfiError::InvalidParameter,
             })?;
@@ -1057,8 +1056,9 @@ impl FixedSizeBlockAllocator {
         handle: efi::Handle,
         strategy: AllocationStrategy,
         align_shift: usize,
-        size: usize,
+        page_count: NonZeroUsize,
     ) -> Result<usize, EfiError> {
+        let size = page_count.get().checked_mul(UEFI_PAGE_SIZE).ok_or(EfiError::InvalidParameter)?;
         let try_bin = match strategy {
             AllocationStrategy::TopDown(None) | AllocationStrategy::BottomUp(None) => true,
             AllocationStrategy::TopDown(Some(max)) | AllocationStrategy::BottomUp(Some(max)) => {
@@ -1077,7 +1077,7 @@ impl FixedSizeBlockAllocator {
                 AllocationStrategy::TopDown(Some(reserved.end as usize)),
                 GcdMemoryType::SystemMemory,
                 align_shift,
-                size,
+                page_count,
                 handle,
                 None,
             )
@@ -1085,10 +1085,10 @@ impl FixedSizeBlockAllocator {
             if addr >= reserved.start as usize {
                 return Ok(addr);
             }
-            let _ = gcd.free_memory_space(addr, size);
+            let _ = gcd.free_memory_space(addr, page_count);
         }
 
-        gcd.allocate_memory_space(strategy, GcdMemoryType::SystemMemory, align_shift, size, handle, None)
+        gcd.allocate_memory_space(strategy, GcdMemoryType::SystemMemory, align_shift, page_count, handle, None)
     }
 }
 
@@ -1252,7 +1252,7 @@ impl SpinLockedFixedSizeBlockAllocator {
                 self.handle,
                 allocation_strategy,
                 align_shift,
-                uefi_pages_to_size!(required_pages),
+                NonZeroUsize::new(required_pages).ok_or(EfiError::InvalidParameter)?,
             )
             .map_err(|err| match err {
                 EfiError::InvalidParameter | EfiError::NotFound | EfiError::AccessDenied => err,
@@ -1434,7 +1434,7 @@ unsafe impl Allocator for SpinLockedFixedSizeBlockAllocator {
                             debug_assert!(false);
                             AllocError
                         })?,
-                        allocation_size,
+                        NonZeroUsize::new(required_pages).ok_or(AllocError)?,
                     )
                     .map_err(|err| {
                         log::error!(
@@ -1500,7 +1500,7 @@ unsafe impl Allocator for SpinLockedFixedSizeBlockAllocator {
                             debug_assert!(false);
                             AllocError
                         })?,
-                        size,
+                        crate::gcd::nonzero_page_count_from_size(size).map_err(|_| AllocError)?,
                     )
                     .map_err(|err| {
                         log::error!(
@@ -1782,7 +1782,16 @@ mod tests {
         let base = unsafe { System.alloc(layout) as u64 };
         // SAFETY: init_memory_blocks is used with a valid backing allocation for tests.
         unsafe {
-            gcd.init_memory_blocks(GcdMemoryType::SystemMemory, base as usize, size, efi::MEMORY_WB, efi::MEMORY_WB)
+            crate::gcd::nonzero_page_count_from_size(size)
+                .and_then(|page_count| {
+                    gcd.init_memory_blocks(
+                        GcdMemoryType::SystemMemory,
+                        base as usize,
+                        page_count,
+                        efi::MEMORY_WB,
+                        efi::MEMORY_WB,
+                    )
+                })
                 .unwrap();
         }
         base
@@ -1832,7 +1841,7 @@ mod tests {
                         DEFAULT_ALLOCATION_STRATEGY,
                         GcdMemoryType::SystemMemory,
                         page_shift_from_alignment(granularity).unwrap(),
-                        allocation_size,
+                        crate::gcd::nonzero_page_count_from_size(allocation_size).unwrap(),
                         DUMMY_HANDLE,
                         None,
                     )
@@ -1928,7 +1937,7 @@ mod tests {
                     DEFAULT_ALLOCATION_STRATEGY,
                     GcdMemoryType::SystemMemory,
                     UEFI_PAGE_SHIFT,
-                    region_size,
+                    crate::gcd::nonzero_page_count_from_size(region_size).unwrap(),
                     DUMMY_HANDLE,
                     None,
                 )
@@ -1974,7 +1983,7 @@ mod tests {
                         DEFAULT_ALLOCATION_STRATEGY,
                         GcdMemoryType::SystemMemory,
                         UEFI_PAGE_SHIFT,
-                        allocation_size,
+                        crate::gcd::nonzero_page_count_from_size(allocation_size).unwrap(),
                         DUMMY_HANDLE,
                         None,
                     )
@@ -2007,7 +2016,7 @@ mod tests {
                         DEFAULT_ALLOCATION_STRATEGY,
                         GcdMemoryType::SystemMemory,
                         UEFI_PAGE_SHIFT,
-                        allocation_size,
+                        crate::gcd::nonzero_page_count_from_size(allocation_size).unwrap(),
                         DUMMY_HANDLE,
                         None,
                     )
@@ -2056,15 +2065,18 @@ mod tests {
             for _ in 0..NUM_ALLOCATIONS {
                 fsb.expand(NonNull::slice_from_raw_parts(
                     NonNull::new(
-                        GCD.allocate_memory_space(
-                            DEFAULT_ALLOCATION_STRATEGY,
-                            GcdMemoryType::SystemMemory,
-                            UEFI_PAGE_SHIFT,
-                            ALLOCATION_SIZE,
-                            DUMMY_HANDLE,
-                            None,
-                        )
-                        .unwrap() as *mut u8,
+                        crate::gcd::nonzero_page_count_from_size(ALLOCATION_SIZE)
+                            .and_then(|page_count| {
+                                GCD.allocate_memory_space(
+                                    DEFAULT_ALLOCATION_STRATEGY,
+                                    GcdMemoryType::SystemMemory,
+                                    UEFI_PAGE_SHIFT,
+                                    page_count,
+                                    DUMMY_HANDLE,
+                                    None,
+                                )
+                            })
+                            .unwrap() as *mut u8,
                     )
                     .unwrap(),
                     ALLOCATION_SIZE,
@@ -2690,14 +2702,19 @@ mod tests {
                 for _ in 0..NUM_ALLOCATIONS {
                     fsb.expand(NonNull::slice_from_raw_parts(
                         NonNull::new(
-                            GCD.allocate_memory_space(
-                                DEFAULT_ALLOCATION_STRATEGY,
-                                GcdMemoryType::SystemMemory,
-                                UEFI_PAGE_SHIFT,
+                            crate::gcd::nonzero_page_count_from_size(
                                 DEFAULT_PAGE_ALLOCATION_GRANULARITY + UEFI_PAGE_SIZE,
-                                DUMMY_HANDLE,
-                                None,
                             )
+                            .and_then(|page_count| {
+                                GCD.allocate_memory_space(
+                                    DEFAULT_ALLOCATION_STRATEGY,
+                                    GcdMemoryType::SystemMemory,
+                                    UEFI_PAGE_SHIFT,
+                                    page_count,
+                                    DUMMY_HANDLE,
+                                    None,
+                                )
+                            })
                             .unwrap() as *mut u8,
                         )
                         .unwrap(),
@@ -3361,11 +3378,11 @@ mod tests {
             let second_page = first_page + UEFI_PAGE_SIZE;
 
             assert_eq!(
-                GCD.set_memory_space_attributes(first_page, UEFI_PAGE_SIZE, efi::MEMORY_WB | efi::MEMORY_XP),
+                GCD.set_memory_space_attributes(first_page, 1, efi::MEMORY_WB | efi::MEMORY_XP),
                 Err(EfiError::NotReady)
             );
             assert_eq!(
-                GCD.set_memory_space_attributes(second_page, UEFI_PAGE_SIZE, efi::MEMORY_WB | efi::MEMORY_RO),
+                GCD.set_memory_space_attributes(second_page, 1, efi::MEMORY_WB | efi::MEMORY_RO),
                 Err(EfiError::NotReady)
             );
 
@@ -3394,15 +3411,18 @@ mod tests {
             );
             let pages = 2;
             let allocation = base + size - uefi_pages_to_size!(pages);
-            GCD.allocate_memory_space(
-                AllocationStrategy::Address(allocation),
-                GcdMemoryType::SystemMemory,
-                UEFI_PAGE_SHIFT,
-                uefi_pages_to_size!(pages),
-                DUMMY_HANDLE,
-                None,
-            )
-            .unwrap();
+            crate::gcd::nonzero_page_count_from_size(uefi_pages_to_size!(pages))
+                .and_then(|page_count| {
+                    GCD.allocate_memory_space(
+                        AllocationStrategy::Address(allocation),
+                        GcdMemoryType::SystemMemory,
+                        UEFI_PAGE_SHIFT,
+                        page_count,
+                        DUMMY_HANDLE,
+                        None,
+                    )
+                })
+                .unwrap();
             let allocated_attributes =
                 GCD.memory_protection_policy.apply_allocated_memory_protection_policy(0, GcdMemoryType::SystemMemory);
             assert_eq!(page_attributes(&GCD, allocation), allocated_attributes);
@@ -3823,7 +3843,7 @@ mod tests {
                     DEFAULT_ALLOCATION_STRATEGY,
                     GcdMemoryType::SystemMemory,
                     UEFI_PAGE_SHIFT,
-                    region_size,
+                    crate::gcd::nonzero_page_count_from_size(region_size).unwrap(),
                     DUMMY_HANDLE,
                     None,
                 )
@@ -3866,7 +3886,7 @@ mod tests {
                         DEFAULT_ALLOCATION_STRATEGY,
                         GcdMemoryType::SystemMemory,
                         UEFI_PAGE_SHIFT,
-                        region_size,
+                        crate::gcd::nonzero_page_count_from_size(region_size).unwrap(),
                         DUMMY_HANDLE,
                         None,
                     )
@@ -3911,7 +3931,7 @@ mod tests {
                         DEFAULT_ALLOCATION_STRATEGY,
                         GcdMemoryType::SystemMemory,
                         UEFI_PAGE_SHIFT,
-                        region_size,
+                        crate::gcd::nonzero_page_count_from_size(region_size).unwrap(),
                         DUMMY_HANDLE,
                         None,
                     )

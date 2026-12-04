@@ -218,7 +218,9 @@ extern "efiapi" fn set_memory_attributes(
     length: u64,
     attributes: u64,
 ) -> efi::Status {
-    match dxe_services::core_set_memory_space_attributes(base_address, length, attributes) {
+    match crate::gcd::page_count_from_size((length) as usize)
+        .and_then(|page_count| dxe_services::core_set_memory_space_attributes(base_address, page_count, attributes))
+    {
         Ok(()) => efi::Status::SUCCESS,
         Err(status) => status.into(),
     }

@@ -157,3 +157,54 @@ for every API.
 `NonZero` should not be used for FFI functions because we cannot check what will be passed by the caller at compile
 time, which could allow for undefined behavior. Instead, FFI functions should accept the primitive type, check for zero,
 then construct the `NonZero` to pass to internal Patina functions.
+
+## Convention Constrained APIs
+
+Patina also follows other patterns that are not compiler enforced, but are convention enforced, i.e. the compiler won't
+validate that the values are within bounds, but the developer is encouraged to prevent using APIs incorrectly by the
+way they are designed.
+
+### Page Counts Instead of Expected Page Aligned Sizes
+
+Many APIs in UEFI expect to operate on page aligned sizes. In all cases, a page count should be accepted as the
+parameter instead of a size.
+
+e.g.
+
+```rust
+# use patina::base::UEFI_PAGE_MASK;
+# use patina::error::EfiError;
+fn map_memory_range(base: usize, size: usize, attributes: MemoryAttributes) -> Result<(), EfiError> {
+  if size & UEFI_PAGE_MASK != 0 {
+    // non-page aligned size
+    return Err(EfiError::InvalidParameter);
+  }
+
+  if size > SOME_ARBITRARY_SIZE {
+    // let's also make sure this isn't too big
+    return Err(EfiError::InvalidParameter);
+  }
+
+  // map
+
+  Ok(())
+}
+```
+
+becomes
+
+```rust
+# use patina::error::EfiError;
+fn map_memory_range(base: usize, page_count: usize, attributes: MemoryAttributes) -> Result<(), EfiError> {
+  if page_count > SOME_ARBITRARY_PAGE_COUNT {
+    // even though we are guaranteed to have a page count here, we should still check this isn't outrageously large
+    return Err(EfiError::InvalidParameter);
+  }
+
+  // map
+
+  Ok(())
+}
+```
+
+This design pattern may be used wherever page aligned sizes are expected, including in FFI code.
