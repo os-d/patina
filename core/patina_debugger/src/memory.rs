@@ -78,6 +78,7 @@ pub fn write_memory<Arch: DebuggerArch>(address: u64, buffer: &[u8]) -> Result<(
     let mut current = address;
     while current < end_address {
         let page = current & PAGE_MASK;
+        let frame = patina::PageFrameNumber::from_base_address(page as usize).map_err(|_| ())?;
         let end = (page + PAGE_SIZE).min(end_address);
         let len = (end - current) as usize;
         // Note: Since current is always >= address, this offset cannot be negative.
@@ -86,13 +87,13 @@ pub fn write_memory<Arch: DebuggerArch>(address: u64, buffer: &[u8]) -> Result<(
         // Check that this page is writable before writing. If it is not, then temporarily
         // modify the page table to allow writing.
         let attributes = page_table
-            .query_memory_region(page, NonZeroUsize::MIN)
+            .query_memory_region(frame, NonZeroUsize::MIN)
             .map_err(|_| ())
             .expect("Unexpected failure on address that was already checked.");
 
         if attributes.contains(MemoryAttributes::ReadOnly) {
             page_table
-                .map_memory_region(page, NonZeroUsize::MIN, attributes & !MemoryAttributes::ReadOnly)
+                .map_memory_region(frame, NonZeroUsize::MIN, attributes & !MemoryAttributes::ReadOnly)
                 .map_err(|_| ())?;
         }
 
@@ -106,7 +107,7 @@ pub fn write_memory<Arch: DebuggerArch>(address: u64, buffer: &[u8]) -> Result<(
             // Restore the original page attributes. Panic if this fails as the
             // debugger should not allow the system to continue if it's state cannot be restored.
             page_table
-                .map_memory_region(page, NonZeroUsize::MIN, attributes)
+                .map_memory_region(frame, NonZeroUsize::MIN, attributes)
                 .expect("Failed to restore page table attributes!");
         }
 
@@ -147,7 +148,8 @@ fn check_paging_range<P: PatinaPageTable>(page_table: &P, start_address: u64, le
     // start_address + length - 1. This avoids overflow in the self map case
     let mut page = start_address & PAGE_MASK;
     while page <= start_address + (length - 1) as u64 {
-        let res = page_table.query_memory_region(page, NonZeroUsize::MIN);
+        let frame = patina::PageFrameNumber::from_base_address(page as usize).map_err(|_| ())?;
+        let res = page_table.query_memory_region(frame, NonZeroUsize::MIN);
         let valid = match res {
             Ok(attributes) => {
                 !attributes.contains(MemoryAttributes::ReadProtect)
@@ -191,19 +193,19 @@ mod tests {
         pub MemPageTable {}
 
         impl PatinaPageTable for MemPageTable {
-            fn map_memory_region(&mut self, address: u64, page_count: NonZeroUsize, attributes: MemoryAttributes) -> Result<(), PagingError>;
+            fn map_memory_region(&mut self, address: patina::PageFrameNumber, page_count: NonZeroUsize, attributes: MemoryAttributes) -> Result<(), PagingError>;
             fn map_aliased_memory_region(
                 &mut self,
-                virtual_address: u64,
-                physical_address: u64,
+                virtual_address: patina::PageFrameNumber,
+                physical_address: patina::PageFrameNumber,
                 page_count: NonZeroUsize,
                 attributes: MemoryAttributes,
             ) -> Result<(), PagingError>;
-            fn unmap_memory_region(&mut self, address: u64, page_count: NonZeroUsize) -> Result<(), PagingError>;
+            fn unmap_memory_region(&mut self, address: patina::PageFrameNumber, page_count: NonZeroUsize) -> Result<(), PagingError>;
             fn install_page_table(&mut self) -> Result<(), PagingError>;
-            fn query_memory_region(&self, address: u64, page_count: NonZeroUsize) -> Result<MemoryAttributes, (PagingError, Option<MemoryAttributes>)>;
+            fn query_memory_region(&self, address: patina::PageFrameNumber, page_count: NonZeroUsize) -> Result<MemoryAttributes, (PagingError, Option<MemoryAttributes>)>;
             fn cache_attribute_source(&self) -> CacheAttributeSource;
-            fn dump_page_tables(&self, address: u64, page_count: NonZeroUsize) -> Result<(), PagingError>;
+            fn dump_page_tables(&self, address: patina::PageFrameNumber, page_count: NonZeroUsize) -> Result<(), PagingError>;
             fn handle_cacheability_change(
                 &self,
                 address: u64,

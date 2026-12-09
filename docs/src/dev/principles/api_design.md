@@ -172,8 +172,10 @@ parameter instead of a size.
 e.g.
 
 ```rust
-# use patina::base::UEFI_PAGE_MASK;
+# use patina::UEFI_PAGE_MASK;
 # use patina::error::EfiError;
+# type MemoryAttributes = u64;
+# const SOME_ARBITRARY_SIZE: usize = 0x10000;
 fn map_memory_range(base: usize, size: usize, attributes: MemoryAttributes) -> Result<(), EfiError> {
   if size & UEFI_PAGE_MASK != 0 {
     // non-page aligned size
@@ -195,6 +197,8 @@ becomes
 
 ```rust
 # use patina::error::EfiError;
+# type MemoryAttributes = u64;
+# const SOME_ARBITRARY_PAGE_COUNT: usize = 16;
 fn map_memory_range(base: usize, page_count: usize, attributes: MemoryAttributes) -> Result<(), EfiError> {
   if page_count > SOME_ARBITRARY_PAGE_COUNT {
     // even though we are guaranteed to have a page count here, we should still check this isn't outrageously large
@@ -208,3 +212,32 @@ fn map_memory_range(base: usize, page_count: usize, attributes: MemoryAttributes
 ```
 
 This design pattern may be used wherever page aligned sizes are expected, including in FFI code.
+
+### Page Frame Numbers Instead of Expected Page Aligned Addresses
+
+Use `PageFrameNumber` for internal APIs that require a page-aligned base. It uses 4 KiB UEFI page
+units and permits frame zero. Constructors reject unaligned byte addresses and frame numbers whose
+byte addresses would overflow. Keep raw addresses at FFI boundaries and validate them before calling
+the typed API.
+
+```rust
+use core::num::NonZeroUsize;
+use patina::{MemoryRange, PageFrameNumber};
+
+let frame = PageFrameNumber::from_base_address(0x3000)?;
+let next = frame.add_page_count(2)?;
+assert_eq!(next.as_base_address(), 0x5000);
+assert_eq!(frame.address_at_offset(7)?, 0x3007);
+let range = MemoryRange::from_page_frames(frame, NonZeroUsize::new(2).unwrap())?;
+assert_eq!(range.base_page_frame()?, frame);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+`MemoryRange::new` and `MemoryRange::from_pages` still accept byte addresses, including unaligned
+bases. Use `from_page_frames` when the base must be page aligned; `base_page_frame` validates an
+existing range's base without rounding it.
+
+A PFN does not prove accessibility, non-nullness, ownership, or a physical-to-virtual translation.
+Its `as_ptr<T>` returns a raw pointer, which can be null or insufficiently aligned for `T`.
+Retain an allocation's original pointer when managing ownership. Inclusive maximum-address
+constraints and byte-granular interfaces should continue to use full addresses.

@@ -120,9 +120,12 @@ impl SnapshotVerificationContext for SupervisorSnapshotVerificationContext<'_> {
     }
 
     fn free_scratch(&self, base: u64, pages: NonZeroUsize) -> Result<(), ()> {
-        security_state().page_allocator().free_pages(base, pages).map_err(|err| {
-            log::error!("verify_policy_snapshot: failed to free scratch buffer: {err:?}");
-        })
+        security_state()
+            .page_allocator()
+            .free_pages(patina::PageFrameNumber::from_base_address((base) as usize).map_err(|_| ())?, pages)
+            .map_err(|err| {
+                log::error!("verify_policy_snapshot: failed to free scratch buffer: {err:?}");
+            })
     }
 }
 

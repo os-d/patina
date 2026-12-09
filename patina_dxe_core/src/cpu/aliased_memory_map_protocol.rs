@@ -62,7 +62,12 @@ extern "efiapi" fn create_aliased_mapping(
     }
 
     match crate::gcd::nonzero_page_count_from_size((length) as usize).and_then(|page_count| {
-        dxe_services::core_map_aliased_memory_region(virtual_address, physical_address, page_count, attributes)
+        dxe_services::core_map_aliased_memory_region(
+            patina::PageFrameNumber::from_base_address((virtual_address) as usize)?,
+            patina::PageFrameNumber::from_base_address((physical_address) as usize)?,
+            page_count,
+            attributes,
+        )
     }) {
         Ok(()) => efi::Status::SUCCESS,
         Err(err) => err.into(),
@@ -78,9 +83,12 @@ extern "efiapi" fn unmap_aliased_mapping(
         return efi::Status::INVALID_PARAMETER;
     }
 
-    match crate::gcd::nonzero_page_count_from_size((length) as usize)
-        .and_then(|page_count| dxe_services::core_unmap_aliased_memory_region(virtual_address, page_count))
-    {
+    match crate::gcd::nonzero_page_count_from_size((length) as usize).and_then(|page_count| {
+        dxe_services::core_unmap_aliased_memory_region(
+            patina::PageFrameNumber::from_base_address((virtual_address) as usize)?,
+            page_count,
+        )
+    }) {
         Ok(()) => efi::Status::SUCCESS,
         Err(err) => err.into(),
     }

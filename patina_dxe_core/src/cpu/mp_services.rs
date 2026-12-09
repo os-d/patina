@@ -137,7 +137,13 @@ impl MpServicesComponent {
             // SAFETY: The first page belongs to this AP stack allocation and is
             // intentionally made inaccessible as its stack-overflow guard.
             unsafe {
-                mm.set_page_attributes(stack_base, NonZeroUsize::MIN, AccessType::NoAccess, None).map_err(|e| {
+                mm.set_page_attributes(
+                    patina::PageFrameNumber::from_base_address(stack_base)?,
+                    NonZeroUsize::MIN,
+                    AccessType::NoAccess,
+                    None,
+                )
+                .map_err(|e| {
                     log::error!("Failed to set AP stack guard page attributes: {e:?}");
                     EfiError::DeviceError
                 })?;
@@ -580,11 +586,8 @@ mod tests {
         memory
             .expect_set_page_attributes()
             .times(2)
-            .withf(|address, page_count, access, caching| {
-                address.is_multiple_of(patina::UEFI_PAGE_SIZE)
-                    && page_count.get() == 1
-                    && *access == AccessType::NoAccess
-                    && caching.is_none()
+            .withf(|_, page_count, access, caching| {
+                page_count.get() == 1 && *access == AccessType::NoAccess && caching.is_none()
             })
             .returning(|_, _, _, _| Ok(()));
         let memory = memory_service(memory);

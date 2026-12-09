@@ -29,7 +29,6 @@ use patina::{
     },
     error::EfiError,
     uefi::memory::EfiMemoryType,
-    uefi_pages_to_size,
 };
 
 use super::control::{self, ApStateMachine};
@@ -366,17 +365,17 @@ impl MpDispatcher for MpSupport {
                 EfiError::OutOfResources
             })?;
 
+        let bootstrap_frame = bootstrap_allocation.page_frame_number();
         let bootstrap_page = bootstrap_allocation.leak_as_slice::<u8>();
-        let bootstrap_base = bootstrap_page.as_mut_ptr();
         ap_bootstrap::prepare(bootstrap_page)?;
         let startup_vector = ap_bootstrap::startup_vector(
-            bootstrap_base as usize,
+            bootstrap_frame,
             NonZeroUsize::new(ap_bootstrap::PAGE_COUNT).expect("AP bootstrap includes code"),
         )?;
         // SAFETY: The complete range is the bootstrap allocation initialized above.
         unsafe {
             memory_manager
-                .set_page_attributes(bootstrap_base as usize, NonZeroUsize::MIN, AccessType::ReadExecute, None)
+                .set_page_attributes(bootstrap_frame, NonZeroUsize::MIN, AccessType::ReadExecute, None)
                 .map_err(|e| {
                     log::error!("Failed to make the AP bootstrap executable: {e:?}");
                     EfiError::DeviceError
@@ -394,14 +393,14 @@ impl MpDispatcher for MpSupport {
                 log::error!("Failed to allocate AP park pages: {e:?}");
                 EfiError::OutOfResources
             })?;
+        let park_frame = park_allocation.page_frame_number();
         let park_pages = park_allocation.leak_as_slice::<u8>();
-        let park_base = park_pages.as_mut_ptr();
         park::prepare(park_pages)?;
         // SAFETY: The complete range is the reserved park allocation initialized above.
         unsafe {
             memory_manager
                 .set_page_attributes(
-                    park_base as usize,
+                    park_frame,
                     NonZeroUsize::new(park::PAGE_COUNT).expect("AP park allocation includes code"),
                     AccessType::ReadOnly,
                     None,
@@ -412,7 +411,7 @@ impl MpDispatcher for MpSupport {
                 })?;
             memory_manager
                 .set_page_attributes(
-                    park_base as usize + uefi_pages_to_size!(park::CODE_PAGE_INDEX),
+                    park_frame.add_page_count(park::CODE_PAGE_INDEX)?,
                     NonZeroUsize::MIN,
                     AccessType::ReadExecute,
                     None,

@@ -36,10 +36,11 @@ where
     // Paging related APIs
     fn map_memory_region(
         &mut self,
-        address: u64,
+        address: patina::PageFrameNumber,
         page_count: NonZeroUsize,
         attributes: MemoryAttributes,
     ) -> Result<(), PagingError> {
+        let address = address.as_base_address() as u64;
         let size = page_count.get().checked_mul(patina::UEFI_PAGE_SIZE).ok_or(PagingError::InvalidMemoryRange)? as u64;
         let cache_attributes = attributes & MemoryAttributes::CacheAttributesMask;
         let memory_attributes = attributes & MemoryAttributes::AccessAttributesMask;
@@ -55,11 +56,13 @@ where
 
     fn map_aliased_memory_region(
         &mut self,
-        virtual_address: u64,
-        physical_address: u64,
+        virtual_address: patina::PageFrameNumber,
+        physical_address: patina::PageFrameNumber,
         page_count: NonZeroUsize,
         attributes: MemoryAttributes,
     ) -> Result<(), PagingError> {
+        let virtual_address = virtual_address.as_base_address() as u64;
+        let physical_address = physical_address.as_base_address() as u64;
         let size = page_count.get().checked_mul(patina::UEFI_PAGE_SIZE).ok_or(PagingError::InvalidMemoryRange)? as u64;
         let cache_attributes = attributes & MemoryAttributes::CacheAttributesMask;
         let memory_attributes = attributes & MemoryAttributes::AccessAttributesMask;
@@ -75,7 +78,12 @@ where
             .map_err(Into::into)
     }
 
-    fn unmap_memory_region(&mut self, address: u64, page_count: NonZeroUsize) -> Result<(), PagingError> {
+    fn unmap_memory_region(
+        &mut self,
+        address: patina::PageFrameNumber,
+        page_count: NonZeroUsize,
+    ) -> Result<(), PagingError> {
+        let address = address.as_base_address() as u64;
         let size = page_count.get().checked_mul(patina::UEFI_PAGE_SIZE).ok_or(PagingError::InvalidMemoryRange)? as u64;
         self.paging.unmap_memory_region(address, size).map_err(Into::into)
     }
@@ -86,9 +94,10 @@ where
 
     fn query_memory_region(
         &self,
-        address: u64,
+        address: patina::PageFrameNumber,
         page_count: NonZeroUsize,
     ) -> Result<MemoryAttributes, (PagingError, Option<MemoryAttributes>)> {
+        let address = address.as_base_address() as u64;
         let size =
             page_count.get().checked_mul(patina::UEFI_PAGE_SIZE).ok_or((PagingError::InvalidMemoryRange, None))? as u64;
         // start by getting the caching attributes as we need to return those even if the page is unmapped in the
@@ -120,7 +129,8 @@ where
         if self.mtrr_supported { CacheAttributeSource::Processor } else { CacheAttributeSource::Unsupported }
     }
 
-    fn dump_page_tables(&self, address: u64, page_count: NonZeroUsize) -> Result<(), PagingError> {
+    fn dump_page_tables(&self, address: patina::PageFrameNumber, page_count: NonZeroUsize) -> Result<(), PagingError> {
+        let address = address.as_base_address() as u64;
         let size = page_count.get().checked_mul(patina::UEFI_PAGE_SIZE).ok_or(PagingError::InvalidMemoryRange)? as u64;
         self.paging.dump_page_tables(address, size).map_err(Into::into)
     }
@@ -214,7 +224,11 @@ mod tests {
 
         let mut paging = EfiCpuPagingX64 { paging: mock_page_table, mtrr: mock_mtrr, mtrr_supported: true };
 
-        let result = paging.map_memory_region(0x1000, NonZeroUsize::new(2).unwrap(), MemoryAttributes::Uncached);
+        let result = paging.map_memory_region(
+            patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+            NonZeroUsize::new(2).unwrap(),
+            MemoryAttributes::Uncached,
+        );
         assert!(result.is_ok());
     }
 
@@ -223,11 +237,27 @@ mod tests {
         let mut paging = EfiCpuPagingX64 { paging: MockPageTable::new(), mtrr: MockMtrr::new(), mtrr_supported: true };
         let pages = NonZeroUsize::MAX;
         assert_eq!(
-            paging.map_memory_region(0, pages, MemoryAttributes::ReadOnly),
+            paging.map_memory_region(
+                patina::PageFrameNumber::from_base_address(0_usize).expect("page-aligned test address"),
+                pages,
+                MemoryAttributes::ReadOnly
+            ),
             Err(PagingError::InvalidMemoryRange)
         );
-        assert_eq!(paging.unmap_memory_region(0, pages), Err(PagingError::InvalidMemoryRange));
-        assert_eq!(paging.query_memory_region(0, pages), Err((PagingError::InvalidMemoryRange, None)));
+        assert_eq!(
+            paging.unmap_memory_region(
+                patina::PageFrameNumber::from_base_address(0_usize).expect("page-aligned test address"),
+                pages
+            ),
+            Err(PagingError::InvalidMemoryRange)
+        );
+        assert_eq!(
+            paging.query_memory_region(
+                patina::PageFrameNumber::from_base_address(0_usize).expect("page-aligned test address"),
+                pages
+            ),
+            Err((PagingError::InvalidMemoryRange, None))
+        );
     }
 
     #[test]
@@ -258,8 +288,8 @@ mod tests {
         let mut paging = EfiCpuPagingX64 { paging: mock_page_table, mtrr: mock_mtrr, mtrr_supported: true };
 
         let result = paging.map_aliased_memory_region(
-            0x2000,
-            0x1000,
+            patina::PageFrameNumber::from_base_address(0x2000_usize).expect("page-aligned test address"),
+            patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
             NonZeroUsize::MIN,
             MemoryAttributes::Writeback | MemoryAttributes::ReadOnly,
         );
@@ -275,7 +305,10 @@ mod tests {
 
         let mut paging = EfiCpuPagingX64 { paging: mock_page_table, mtrr: mock_mtrr, mtrr_supported: true };
 
-        let result = paging.unmap_memory_region(0x1000, NonZeroUsize::MIN);
+        let result = paging.unmap_memory_region(
+            patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+            NonZeroUsize::MIN,
+        );
         assert!(result.is_ok());
     }
 
@@ -290,7 +323,11 @@ mod tests {
 
         let mut paging = EfiCpuPagingX64 { paging: mock_page_table, mtrr: mock_mtrr, mtrr_supported: true };
 
-        let result = paging.map_memory_region(0x1000, NonZeroUsize::MIN, MemoryAttributes::Uncached);
+        let result = paging.map_memory_region(
+            patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+            NonZeroUsize::MIN,
+            MemoryAttributes::Uncached,
+        );
         assert!(result.is_ok());
     }
 
@@ -308,7 +345,7 @@ mod tests {
 
         assert_eq!(
             paging.map_memory_region(
-                0x1000,
+                patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
                 NonZeroUsize::MIN,
                 MemoryAttributes::Writeback | MemoryAttributes::ReadOnly
             ),
@@ -338,7 +375,14 @@ mod tests {
 
             let mut paging = EfiCpuPagingX64 { paging: mock_page_table, mtrr: mock_mtrr, mtrr_supported: true };
 
-            assert_eq!(paging.map_memory_region(0x1000, NonZeroUsize::MIN, attributes), Ok(()));
+            assert_eq!(
+                paging.map_memory_region(
+                    patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+                    NonZeroUsize::MIN,
+                    attributes
+                ),
+                Ok(())
+            );
         }
     }
 
@@ -348,14 +392,18 @@ mod tests {
 
         // UncachedExport has no MTRR equivalent.
         assert_eq!(
-            paging.map_memory_region(0x1000, NonZeroUsize::MIN, MemoryAttributes::UncachedExport),
+            paging.map_memory_region(
+                patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+                NonZeroUsize::MIN,
+                MemoryAttributes::UncachedExport
+            ),
             Err(PagingError::Unsupported)
         );
 
         // Multiple cache types cannot be applied at once either.
         assert_eq!(
             paging.map_memory_region(
-                0x1000,
+                patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
                 NonZeroUsize::MIN,
                 MemoryAttributes::Uncached | MemoryAttributes::Writeback
             ),
@@ -381,7 +429,10 @@ mod tests {
             let paging = EfiCpuPagingX64 { paging: mock_page_table, mtrr: mock_mtrr, mtrr_supported: true };
 
             assert_eq!(
-                paging.query_memory_region(0x1000, NonZeroUsize::MIN),
+                paging.query_memory_region(
+                    patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+                    NonZeroUsize::MIN
+                ),
                 Ok(MemoryAttributes::ReadOnly | expected)
             );
         }
@@ -397,7 +448,10 @@ mod tests {
             let paging = EfiCpuPagingX64 { paging: MockPageTable::new(), mtrr: mock_mtrr, mtrr_supported: true };
 
             assert_eq!(
-                paging.query_memory_region(0x1000, NonZeroUsize::MIN),
+                paging.query_memory_region(
+                    patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+                    NonZeroUsize::MIN
+                ),
                 Err((PagingError::InvalidParameter, None))
             );
         }
@@ -410,7 +464,13 @@ mod tests {
 
         let paging = EfiCpuPagingX64 { paging: MockPageTable::new(), mtrr: mock_mtrr, mtrr_supported: true };
 
-        assert_eq!(paging.query_memory_region(0x1000, NonZeroUsize::MIN), Err((PagingError::OutOfResources, None)));
+        assert_eq!(
+            paging.query_memory_region(
+                patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+                NonZeroUsize::MIN
+            ),
+            Err((PagingError::OutOfResources, None))
+        );
     }
 
     #[test]
@@ -423,7 +483,10 @@ mod tests {
 
         let paging = EfiCpuPagingX64 { paging: mock_page_table, mtrr: mock_mtrr, mtrr_supported: true };
 
-        let result = paging.query_memory_region(0x1000, NonZeroUsize::MIN);
+        let result = paging.query_memory_region(
+            patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+            NonZeroUsize::MIN,
+        );
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), MemoryAttributes::Writeback | MemoryAttributes::Uncached);
     }
@@ -439,7 +502,10 @@ mod tests {
         let paging = EfiCpuPagingX64 { paging: mock_page_table, mtrr: mock_mtrr, mtrr_supported: true };
 
         assert_eq!(
-            paging.query_memory_region(0x1000, NonZeroUsize::MIN),
+            paging.query_memory_region(
+                patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+                NonZeroUsize::MIN
+            ),
             Err((PagingError::NoMapping, Some(MemoryAttributes::Writeback)))
         );
     }
@@ -454,7 +520,13 @@ mod tests {
 
         let paging = EfiCpuPagingX64 { paging: mock_page_table, mtrr: mock_mtrr, mtrr_supported: false };
 
-        assert_eq!(paging.query_memory_region(0x1000, NonZeroUsize::MIN), Ok(MemoryAttributes::ReadOnly));
+        assert_eq!(
+            paging.query_memory_region(
+                patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+                NonZeroUsize::MIN
+            ),
+            Ok(MemoryAttributes::ReadOnly)
+        );
     }
 
     #[test]

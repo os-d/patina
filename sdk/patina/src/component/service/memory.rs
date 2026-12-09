@@ -116,9 +116,10 @@ pub trait MemoryManager {
     ///     // Allocate a page of memory and manually manage it, making sure
     ///     // to free it.
     ///     let alloc = memory_manager.allocate_pages(NonZeroUsize::MIN, AllocationOptions::new())?;
-    ///     let ptr = alloc.into_raw_ptr::<u8>().unwrap();
-    ///     // SAFETY: ptr was just obtained from allocate_pages, so it is a valid page-aligned address.
-    ///     unsafe { memory_manager.free_pages(ptr as usize, NonZeroUsize::MIN)? };
+    ///     let frame = alloc.page_frame_number();
+    ///     let _ptr = alloc.into_raw_ptr::<u8>().unwrap();
+    ///     // SAFETY: frame identifies the page just allocated by this memory manager.
+    ///     unsafe { memory_manager.free_pages(frame, NonZeroUsize::MIN)? };
     ///
     ///     Ok(())
     /// }
@@ -207,7 +208,7 @@ pub trait MemoryManager {
     /// `FreePages` API to be called at or below `TPL_NOTIFY`.
     /// This SDK method is not itself a UEFI service. Freeing runtime pages can also update the
     /// memory attributes configuration table, acquiring `TPL_NOTIFY` locks.
-    unsafe fn free_pages(&self, address: usize, page_count: NonZeroUsize) -> Result<(), MemoryError>;
+    unsafe fn free_pages(&self, address: crate::PageFrameNumber, page_count: NonZeroUsize) -> Result<(), MemoryError>;
 
     /// Gets a heap allocator for the specified memory type.
     ///
@@ -284,7 +285,7 @@ pub trait MemoryManager {
     ///
     unsafe fn set_page_attributes(
         &self,
-        address: usize,
+        address: crate::PageFrameNumber,
         page_count: NonZeroUsize,
         access: AccessType,
         caching: Option<CachingType>,
@@ -314,7 +315,7 @@ pub trait MemoryManager {
     ///
     fn get_page_attributes(
         &self,
-        address: usize,
+        address: crate::PageFrameNumber,
         page_count: NonZeroUsize,
     ) -> Result<(AccessType, CachingType), MemoryError>;
 }
@@ -485,6 +486,12 @@ impl PageAllocation {
     #[inline(always)]
     pub fn page_count(&self) -> NonZeroUsize {
         self.page_count
+    }
+
+    /// Returns the validated page frame address without replacing the allocation's original pointer.
+    pub fn page_frame_number(&self) -> crate::PageFrameNumber {
+        crate::PageFrameNumber::from_base_address(self.blob.addr().get())
+            .expect("page allocations have page-aligned pointers")
     }
 
     /// Gets the length of the allocation in bytes.
@@ -691,7 +698,7 @@ impl PageAllocation {
         //         this structure contains the only reference to the memory and
         //         the memory is safe to free.
         unsafe {
-            if self.memory_manager.free_pages(address, self.page_count).is_err() {
+            if self.memory_manager.free_pages(self.page_frame_number(), self.page_count).is_err() {
                 log_debug_assert!("Failed to free page allocation at {address:x}!");
             }
         }
@@ -743,10 +750,11 @@ unsafe impl Allocator for PageFree {
         }
 
         let address = self.blob.addr().get();
+        let frame = crate::PageFrameNumber::from_base_address(address).expect("page allocations are page aligned");
         // SAFETY: PageFree structures are only created when the memory is converted
         //         into a smart pointer. The smart pointers themselves will ensure
         //         that the memory is safe to free.
-        if unsafe { self.memory_manager.free_pages(address, self.page_count).is_err() } {
+        if unsafe { self.memory_manager.free_pages(frame, self.page_count).is_err() } {
             log_debug_assert!("Failed to free page allocation at {address:x}!");
         }
     }
@@ -867,6 +875,15 @@ pub enum MemoryError {
     UnsupportedAttributes,
 }
 
+impl From<crate::PageFrameNumberError> for MemoryError {
+    fn from(error: crate::PageFrameNumberError) -> Self {
+        match error {
+            crate::PageFrameNumberError::UnalignedAddress => Self::UnalignedAddress,
+            crate::PageFrameNumberError::AddressOverflow => Self::InvalidAddress,
+        }
+    }
+}
+
 impl From<MemoryError> for EfiError {
     fn from(value: MemoryError) -> Self {
         match value {
@@ -886,7 +903,7 @@ pub enum PageAllocationStrategy {
     /// Allocate at the specified address. The wrapped address must be page aligned.
     /// If the memory starting at this address through the requested length is not
     /// available, an error will be returned.
-    Address(usize),
+    Address(crate::PageFrameNumber),
     /// Allocate at an address no larger than the specified address (inclusive).
     MaxAddress(usize),
 }
@@ -946,7 +963,12 @@ mod mock {
         /// ## Safety
         /// Caller must ensure that the given address corresponds to a valid block of pages that was allocated with
         /// [`Self::allocate_pages`]
-        unsafe fn free_pages(&self, address: usize, page_count: NonZeroUsize) -> Result<(), MemoryError> {
+        unsafe fn free_pages(
+            &self,
+            address: crate::PageFrameNumber,
+            page_count: NonZeroUsize,
+        ) -> Result<(), MemoryError> {
+            let address = address.as_base_address();
             let ptr = address as *mut u8;
             let layout = Layout::from_size_align(page_count.get() * UEFI_PAGE_SIZE, UEFI_PAGE_SIZE).unwrap();
             // SAFETY: Test code - address was allocated by this same allocator with sa matching layout.
@@ -956,11 +978,12 @@ mod mock {
 
         unsafe fn set_page_attributes(
             &self,
-            address: usize,
+            address: crate::PageFrameNumber,
             _page_count: NonZeroUsize,
             access: AccessType,
             caching: Option<CachingType>,
         ) -> Result<(), MemoryError> {
+            let address = address.as_base_address();
             let caching = caching.unwrap_or(CachingType::WriteBack);
             self.memory_attributes.lock().expect("This is not actually shared.").insert(address, (access, caching));
             Ok(())
@@ -968,9 +991,10 @@ mod mock {
 
         fn get_page_attributes(
             &self,
-            address: usize,
+            address: crate::PageFrameNumber,
             _page_count: NonZeroUsize,
         ) -> Result<(AccessType, CachingType), MemoryError> {
+            let address = address.as_base_address();
             if let Some((access, caching)) =
                 self.memory_attributes.lock().expect("This is not actually shared.").get(&address)
             {
@@ -1013,14 +1037,33 @@ mod tests {
                 .is_err()
         );
         // SAFETY: Test code - intentionally testing that free_pages returns an error.
-        assert!(unsafe { service.free_pages(0, NonZeroUsize::new(5).expect("nonzero page count"),).is_err() });
+        assert!(unsafe {
+            service
+                .free_pages(
+                    crate::PageFrameNumber::from_base_address(0_usize).expect("page-aligned test address"),
+                    NonZeroUsize::new(5).expect("nonzero page count"),
+                )
+                .is_err()
+        });
         // SAFETY: Test code - intentionally testing that set_page_attributes returns an error.
         assert!(unsafe {
             service
-                .set_page_attributes(0, NonZeroUsize::new(5).expect("nonzero page count"), AccessType::ReadOnly, None)
+                .set_page_attributes(
+                    crate::PageFrameNumber::from_base_address(0_usize).expect("page-aligned test address"),
+                    NonZeroUsize::new(5).expect("nonzero page count"),
+                    AccessType::ReadOnly,
+                    None,
+                )
                 .is_err()
         });
-        assert!(service.get_page_attributes(0, NonZeroUsize::new(5).expect("nonzero page count")).is_err());
+        assert!(
+            service
+                .get_page_attributes(
+                    crate::PageFrameNumber::from_base_address(0_usize).expect("page-aligned test address"),
+                    NonZeroUsize::new(5).expect("nonzero page count")
+                )
+                .is_err()
+        );
     }
 
     #[test]
@@ -1149,14 +1192,13 @@ mod tests {
 
     #[test]
     fn test_page_free_should_bubble_update_page_dealloc_error() {
-        let mut value: u8 = 5;
-        let blob = NonNull::new(&raw mut value).unwrap();
+        let mut value = UefiPage([0; UEFI_PAGE_SIZE]);
+        let blob = NonNull::from(&mut value).cast::<u8>();
         let mut mock = MockMemoryManager::new();
         mock.expect_free_pages().returning(|_, _| Err(MemoryError::InvalidAddress));
         let pf = PageFree { blob, page_count: NonZeroUsize::MIN, memory_manager: Box::leak(Box::new(mock)) };
 
-        // SAFETY: Test code - intentionally deallocating to test panic on mock error.
-        // This will panic because the mock returns an error.
+        // SAFETY: The mock reports the deallocation failure without freeing this test-owned page.
         unsafe { pf.deallocate(blob, Layout::new::<u8>()) };
     }
 
@@ -1273,11 +1315,20 @@ mod tests {
         let options = AllocationOptions::default()
             .with_alignment(0x200)
             .with_memory_type(EfiMemoryType::PalCode)
-            .with_strategy(PageAllocationStrategy::Address(0x1000_0000_0000_0004));
+            .with_strategy(PageAllocationStrategy::Address(
+                crate::PageFrameNumber::from_base_address(0x1000_0000_0000_0000_usize)
+                    .expect("page-aligned test address"),
+            ));
 
         assert_eq!(options.alignment(), 0x200);
         assert_eq!(options.memory_type(), EfiMemoryType::PalCode);
-        assert_eq!(options.strategy(), PageAllocationStrategy::Address(0x1000_0000_0000_0004));
+        assert_eq!(
+            options.strategy(),
+            PageAllocationStrategy::Address(
+                crate::PageFrameNumber::from_base_address(0x1000_0000_0000_0000_usize)
+                    .expect("page-aligned test address")
+            )
+        );
     }
 
     #[test]

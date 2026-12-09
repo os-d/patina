@@ -133,6 +133,15 @@ impl core::fmt::Display for PagingError {
 
 impl core::error::Error for PagingError {}
 
+impl From<patina::PageFrameNumberError> for PagingError {
+    fn from(error: patina::PageFrameNumberError) -> Self {
+        match error {
+            patina::PageFrameNumberError::UnalignedAddress => Self::UnalignedAddress,
+            patina::PageFrameNumberError::AddressOverflow => Self::InvalidMemoryRange,
+        }
+    }
+}
+
 /// The `PatinaPageTable` trait is Patina's abstraction layer over the `PageTable` trait
 /// provided by patina-paging. This trait manages architectural abstractions over the page tables.
 pub trait PatinaPageTable {
@@ -152,7 +161,7 @@ pub trait PatinaPageTable {
     /// * Returns `Ok(())` if successful else `Err(PagingError)` if failed
     fn map_memory_region(
         &mut self,
-        address: u64,
+        address: patina::PageFrameNumber,
         page_count: NonZeroUsize,
         attributes: MemoryAttributes,
     ) -> Result<(), PagingError>;
@@ -174,8 +183,8 @@ pub trait PatinaPageTable {
     /// * Returns `Ok(())` if successful else `Err(PagingError)` if failed
     fn map_aliased_memory_region(
         &mut self,
-        va: u64,
-        pa: u64,
+        va: patina::PageFrameNumber,
+        pa: patina::PageFrameNumber,
         page_count: NonZeroUsize,
         attributes: MemoryAttributes,
     ) -> Result<(), PagingError>;
@@ -191,7 +200,11 @@ pub trait PatinaPageTable {
     ///
     /// ## Errors
     /// * Returns `Ok(())` if successful else `Err(PagingError)` if failed
-    fn unmap_memory_region(&mut self, address: u64, page_count: NonZeroUsize) -> Result<(), PagingError>;
+    fn unmap_memory_region(
+        &mut self,
+        address: patina::PageFrameNumber,
+        page_count: NonZeroUsize,
+    ) -> Result<(), PagingError>;
 
     /// Function to install the page table from this page table instance.
     ///
@@ -216,7 +229,7 @@ pub trait PatinaPageTable {
     ///   maintained independently of the page table, otherwise `None`.
     fn query_memory_region(
         &self,
-        address: u64,
+        address: patina::PageFrameNumber,
         page_count: NonZeroUsize,
     ) -> Result<MemoryAttributes, (PagingError, Option<MemoryAttributes>)>;
 
@@ -230,7 +243,7 @@ pub trait PatinaPageTable {
     /// ## Arguments
     /// * `address` - The memory address to map.
     /// * `page_count` - The nonzero number of 4 KiB pages to dump.
-    fn dump_page_tables(&self, address: u64, page_count: NonZeroUsize) -> Result<(), PagingError>;
+    fn dump_page_tables(&self, address: patina::PageFrameNumber, page_count: NonZeroUsize) -> Result<(), PagingError>;
 
     /// Function to handle a change in the cacheability of a memory region.
     /// This function is called when the cacheability of a memory region changes.

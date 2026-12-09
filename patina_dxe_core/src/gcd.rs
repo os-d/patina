@@ -346,9 +346,11 @@ impl MemoryProtectionPolicy {
             match gcd.get_memory_descriptor_for_address(0, |d, _| d.memory_type != GcdMemoryType::NonExistent) {
                 Ok(descriptor) if descriptor.memory_type == GcdMemoryType::SystemMemory => {
                     // set_memory_space_attributes will set both the GCD and paging attributes
-                    if let Err(e) =
-                        gcd.set_memory_space_attributes(0, 1, descriptor.attributes & efi::CACHE_ATTRIBUTE_MASK)
-                    {
+                    if let Err(e) = gcd.set_memory_space_attributes(
+                        patina::PageFrameNumber::from_base_address(0_usize)?,
+                        1,
+                        descriptor.attributes & efi::CACHE_ATTRIBUTE_MASK,
+                    ) {
                         log_debug_assert!("Failed to map page 0 for compat mode. Status: {e:#x?}");
                     }
                 }
@@ -372,7 +374,7 @@ impl MemoryProtectionPolicy {
                         // set_memory_space_attributes will set both the GCD and paging attributes
                         match crate::gcd::page_count_from_size(size).and_then(|page_count| {
                             gcd.set_memory_space_attributes(
-                                address,
+                                patina::PageFrameNumber::from_base_address(address)?,
                                 page_count,
                                 descriptor.attributes & efi::CACHE_ATTRIBUTE_MASK,
                             )
@@ -425,7 +427,11 @@ impl MemoryProtectionPolicy {
 
                         if crate::gcd::page_count_from_size(len as usize)
                             .and_then(|page_count| {
-                                gcd.set_memory_space_attributes(addr as usize, page_count, attributes)
+                                gcd.set_memory_space_attributes(
+                                    patina::PageFrameNumber::from_base_address(addr as usize)?,
+                                    page_count,
+                                    attributes,
+                                )
                             })
                             .is_err()
                         {
@@ -458,7 +464,13 @@ impl MemoryProtectionPolicy {
             .map_or(patina::DEFAULT_CACHE_ATTR, |desc| desc.attributes & efi::CACHE_ATTRIBUTE_MASK);
         if NonZeroUsize::new(image_num_pages)
             .ok_or(EfiError::InvalidParameter)
-            .and_then(|page_count| gcd.set_memory_space_attributes(image_base_page, page_count.get(), stripped_attrs))
+            .and_then(|page_count| {
+                gcd.set_memory_space_attributes(
+                    patina::PageFrameNumber::from_base_address(image_base_page)?,
+                    page_count.get(),
+                    stripped_attrs,
+                )
+            })
             .is_err()
         {
             // if we failed to map this image RWX, we should still attempt to execute it, it may succeed
@@ -550,7 +562,7 @@ pub fn init_gcd(physical_hob_list: *const c_void) {
             .and_then(|page_count| {
                 GCD.init_memory_blocks(
                     GcdMemoryType::SystemMemory,
-                    free_memory_start as usize,
+                    patina::PageFrameNumber::from_base_address(free_memory_start as usize)?,
                     page_count,
                     free_memory_attributes,
                     efi::MEMORY_ACCESS_MASK | free_memory_capabilities,
@@ -716,7 +728,11 @@ pub fn add_hob_resource_descriptors_to_gcd(hob_list: &HobList) {
 
                 match crate::gcd::page_count_from_size(split_range.end.saturating_sub(split_range.start) as usize)
                     .and_then(|page_count| {
-                        GCD.set_memory_space_attributes(split_range.start as usize, page_count, memory_attributes)
+                        GCD.set_memory_space_attributes(
+                            patina::PageFrameNumber::from_base_address(split_range.start as usize)?,
+                            page_count,
+                            memory_attributes,
+                        )
                     }) {
                     // NotReady is expected result here since page table is not yet initialized. In this case GCD
                     // will be updated with the appropriate attributes which will then be sync'd to page table
@@ -1110,7 +1126,8 @@ mod tests {
                     .and_then(|page_count| {
                         GCD.init_memory_blocks(
                             GcdMemoryType::SystemMemory,
-                            address,
+                            patina::PageFrameNumber::from_base_address((address) as usize)
+                                .expect("page-aligned test address"),
                             page_count,
                             efi::MEMORY_WB,
                             efi::CACHE_ATTRIBUTE_MASK | efi::MEMORY_ACCESS_MASK,
@@ -1147,10 +1164,21 @@ mod tests {
             let image = loader_range.start;
             crate::gcd::page_count_from_size((loader_range.end - loader_range.start) as usize)
                 .and_then(|page_count| {
-                    GCD.set_memory_space_attributes(loader_range.start as usize, page_count, efi::MEMORY_WB)
+                    GCD.set_memory_space_attributes(
+                        patina::PageFrameNumber::from_base_address(loader_range.start as usize)
+                            .expect("page-aligned test address"),
+                        page_count,
+                        efi::MEMORY_WB,
+                    )
                 })
                 .unwrap();
-            GCD.set_memory_space_attributes(loader_range.start as usize, 1, efi::MEMORY_WB | efi::MEMORY_XP).unwrap();
+            GCD.set_memory_space_attributes(
+                patina::PageFrameNumber::from_base_address(loader_range.start as usize)
+                    .expect("page-aligned test address"),
+                1,
+                efi::MEMORY_WB | efi::MEMORY_XP,
+            )
+            .unwrap();
 
             let mut descriptors = Vec::with_capacity(GCD.memory_descriptor_count().unwrap() + 10);
             GCD.get_memory_descriptors(&mut descriptors, |descriptor, _| {
@@ -1204,7 +1232,8 @@ mod tests {
                     .and_then(|page_count| {
                         GCD.init_memory_blocks(
                             GcdMemoryType::SystemMemory,
-                            address,
+                            patina::PageFrameNumber::from_base_address((address) as usize)
+                                .expect("page-aligned test address"),
                             page_count,
                             efi::MEMORY_WB,
                             efi::CACHE_ATTRIBUTE_MASK | efi::MEMORY_ACCESS_MASK,
@@ -1249,7 +1278,7 @@ mod tests {
 
             let protected_attributes = efi::MEMORY_WB | efi::MEMORY_RO | efi::MEMORY_XP;
             GCD.set_memory_space_attributes(
-                0,
+                patina::PageFrameNumber::from_base_address(0_usize).expect("page-aligned test address"),
                 core::num::NonZeroUsize::new(0xa0).expect("nonzero page count").get(),
                 protected_attributes,
             )
@@ -1257,19 +1286,30 @@ mod tests {
             for range in &loader_ranges {
                 crate::gcd::page_count_from_size((range.end - range.start) as usize)
                     .and_then(|page_count| {
-                        GCD.set_memory_space_attributes(range.start as usize, page_count, protected_attributes)
+                        GCD.set_memory_space_attributes(
+                            patina::PageFrameNumber::from_base_address(range.start as usize)
+                                .expect("page-aligned test address"),
+                            page_count,
+                            protected_attributes,
+                        )
                     })
                     .unwrap();
             }
             crate::gcd::page_count_from_size(2 * UEFI_PAGE_SIZE)
                 .and_then(|page_count| {
-                    GCD.set_memory_space_attributes(first_image as usize, page_count, protected_attributes)
+                    GCD.set_memory_space_attributes(
+                        patina::PageFrameNumber::from_base_address(first_image as usize)
+                            .expect("page-aligned test address"),
+                        page_count,
+                        protected_attributes,
+                    )
                 })
                 .unwrap();
             crate::gcd::page_count_from_size(2 * UEFI_PAGE_SIZE)
                 .and_then(|page_count| {
                     GCD.set_memory_space_attributes(
-                        second_image as usize,
+                        patina::PageFrameNumber::from_base_address(second_image as usize)
+                            .expect("page-aligned test address"),
                         page_count,
                         efi::MEMORY_WT | efi::MEMORY_RP | efi::MEMORY_RO | efi::MEMORY_XP,
                     )
@@ -1330,7 +1370,8 @@ mod tests {
                     .and_then(|page_count| {
                         GCD.init_memory_blocks(
                             patina::pi::dxe_services::GcdMemoryType::SystemMemory,
-                            address,
+                            patina::PageFrameNumber::from_base_address((address) as usize)
+                                .expect("page-aligned test address"),
                             page_count,
                             efi::MEMORY_WB,
                             efi::CACHE_ATTRIBUTE_MASK | efi::MEMORY_ACCESS_MASK,
@@ -1351,12 +1392,28 @@ mod tests {
             GCD.add_test_page_table(mock_page_table);
 
             crate::gcd::page_count_from_size(2 * UEFI_PAGE_SIZE)
-                .and_then(|page_count| GCD.set_memory_space_attributes(0, page_count, efi::MEMORY_WB | efi::MEMORY_XP))
+                .and_then(|page_count| {
+                    GCD.set_memory_space_attributes(
+                        patina::PageFrameNumber::from_base_address(0_usize).expect("page-aligned test address"),
+                        page_count,
+                        efi::MEMORY_WB | efi::MEMORY_XP,
+                    )
+                })
                 .unwrap();
-            GCD.set_memory_space_attributes(2 * UEFI_PAGE_SIZE, 1, efi::MEMORY_WB).unwrap();
+            GCD.set_memory_space_attributes(
+                patina::PageFrameNumber::from_base_address(2 * UEFI_PAGE_SIZE).expect("page-aligned test address"),
+                1,
+                efi::MEMORY_WB,
+            )
+            .unwrap();
             crate::gcd::page_count_from_size(0xA0000 - 3 * UEFI_PAGE_SIZE)
                 .and_then(|page_count| {
-                    GCD.set_memory_space_attributes(3 * UEFI_PAGE_SIZE, page_count, efi::MEMORY_UC | efi::MEMORY_XP)
+                    GCD.set_memory_space_attributes(
+                        patina::PageFrameNumber::from_base_address(3 * UEFI_PAGE_SIZE)
+                            .expect("page-aligned test address"),
+                        page_count,
+                        efi::MEMORY_UC | efi::MEMORY_XP,
+                    )
                 })
                 .unwrap();
 

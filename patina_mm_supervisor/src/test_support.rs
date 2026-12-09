@@ -390,7 +390,13 @@ impl MappedInitModule {
         // SAFETY: both pools are distinct, page-aligned, writable and remain live.
         unsafe {
             allocator.init_from_regions(&scan_regions(&smram_hobs)).unwrap();
-            paging_allocator.init(paging_memory.base(), NonZeroUsize::new(16).unwrap()).unwrap();
+            paging_allocator
+                .init(
+                    patina::PageFrameNumber::from_base_address((paging_memory.base()) as usize)
+                        .expect("page-aligned test address"),
+                    NonZeroUsize::new(16).unwrap(),
+                )
+                .unwrap();
         }
         let core_base = allocator.allocate_pages(NonZeroUsize::MIN).unwrap();
         let init_base = allocator.allocate_pages(NonZeroUsize::new(3).expect("nonzero page count")).unwrap();

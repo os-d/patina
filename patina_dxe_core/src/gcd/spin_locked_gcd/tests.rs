@@ -133,7 +133,8 @@ fn init_gcd_growth_test(gcd: &SpinLockedGcd) {
             .and_then(|page_count| {
                 gcd.init_memory_blocks(
                     GcdMemoryType::SystemMemory,
-                    memory.as_ptr() as usize,
+                    patina::PageFrameNumber::from_base_address(memory.as_ptr() as usize)
+                        .expect("page-aligned test address"),
                     page_count,
                     efi::MEMORY_WB,
                     efi::MEMORY_WB,
@@ -197,7 +198,8 @@ fn test_gcd_descriptor_growth_worst_case_stays_within_reserve() {
                 let descriptor = free.as_ref();
                 memory
                     .set_memory_space_attributes(
-                        descriptor.base_address as usize,
+                        patina::PageFrameNumber::from_base_address(descriptor.base_address as usize)
+                            .expect("page-aligned test address"),
                         crate::gcd::nonzero_page_count_from_size(descriptor.length as usize).unwrap(),
                         descriptor.attributes | efi::MEMORY_RP,
                     )
@@ -414,7 +416,10 @@ fn test_gcd_descriptor_growth_failure_does_not_block_free() {
             .checked_lock()
             .expect("test memory GCD must be unlocked")
             .allocate_memory_space(
-                AllocateType::Address(descriptor.base_address as usize),
+                AllocateType::Address(
+                    patina::PageFrameNumber::from_base_address(descriptor.base_address as usize)
+                        .expect("page-aligned test address"),
+                ),
                 GcdMemoryType::SystemMemory,
                 UEFI_PAGE_SHIFT,
                 crate::gcd::nonzero_page_count_from_size(descriptor.length as usize).unwrap(),
@@ -424,7 +429,12 @@ fn test_gcd_descriptor_growth_failure_does_not_block_free() {
             .unwrap();
 
         crate::gcd::nonzero_page_count_from_size(descriptor.length as usize)
-            .and_then(|page_count| gcd.free_memory_space(address, page_count))
+            .and_then(|page_count| {
+                gcd.free_memory_space(
+                    patina::PageFrameNumber::from_base_address(address).expect("page-aligned test address"),
+                    page_count,
+                )
+            })
             .unwrap();
 
         assert_eq!(
@@ -497,12 +507,20 @@ fn test_gcd_descriptor_growth_locked_free_preserves_allocation() {
         gcd.memory
             .checked_lock()
             .expect("test memory GCD must be unlocked")
-            .free_memory_space(base, NonZeroUsize::MIN, MemoryStateTransition::Free)
+            .free_memory_space(
+                patina::PageFrameNumber::from_base_address(base).expect("page-aligned test address"),
+                NonZeroUsize::MIN,
+                MemoryStateTransition::Free,
+            )
             .unwrap();
 
         assert_eq!(copy_memory_block(&gcd.memory.checked_lock().expect("test memory GCD must be unlocked")), snapshot);
         gcd.unlock_memory_space();
-        gcd.free_memory_space(base, NonZeroUsize::MIN).unwrap();
+        gcd.free_memory_space(
+            patina::PageFrameNumber::from_base_address(base).expect("page-aligned test address"),
+            NonZeroUsize::MIN,
+        )
+        .unwrap();
         assert!(gcd.get_memory_descriptor_for_address(base as u64, |_, allocated| !allocated).is_ok());
     });
 }
@@ -558,7 +576,7 @@ fn test_add_memory_space_before_memory_blocks_instantiated() {
                     |page_count| {
                         gcd.init_memory_blocks(
                             GcdMemoryType::SystemMemory,
-                            address,
+                            patina::PageFrameNumber::from_base_address(address).expect("page-aligned test address"),
                             page_count,
                             efi::MEMORY_WB,
                             efi::MEMORY_WB,
@@ -1056,7 +1074,9 @@ fn test_allocate_memory_space_before_memory_blocks_instantiated() {
         assert_eq!(
             Err(EfiError::NotFound),
             gcd.allocate_memory_space(
-                AllocateType::Address(0),
+                AllocateType::Address(
+                    patina::PageFrameNumber::from_base_address(0_usize).expect("page-aligned test address")
+                ),
                 GcdMemoryType::SystemMemory,
                 UEFI_PAGE_SHIFT,
                 NonZeroUsize::MIN,
@@ -1096,7 +1116,10 @@ fn test_allocate_memory_space_with_address_outside_processor_range() {
         assert_eq!(
             Err(EfiError::NotFound),
             gcd.allocate_memory_space(
-                AllocateType::Address(gcd.maximum_address - 0x1000),
+                AllocateType::Address(
+                    patina::PageFrameNumber::from_base_address(gcd.maximum_address - 0x1000)
+                        .expect("page-aligned test address")
+                ),
                 GcdMemoryType::Reserved,
                 0,
                 NonZeroUsize::new(0x2).expect("nonzero page count"),
@@ -1107,7 +1130,9 @@ fn test_allocate_memory_space_with_address_outside_processor_range() {
         assert_eq!(
             Err(EfiError::NotFound),
             gcd.allocate_memory_space(
-                AllocateType::Address(gcd.maximum_address),
+                AllocateType::Address(
+                    patina::PageFrameNumber::from_base_address(gcd.maximum_address).expect("page-aligned test address")
+                ),
                 GcdMemoryType::Reserved,
                 0,
                 NonZeroUsize::MIN,
@@ -1141,7 +1166,10 @@ fn test_allocate_memory_space_with_all_memory_type() {
             // SAFETY: Test-controlled addresses and sizes are used with the GCD initialized by create_gcd or get_memory.
             unsafe { gcd.add_memory_space(memory_type, (i + 1) * UEFI_PAGE_SIZE, UEFI_PAGE_SIZE, 0) }.unwrap();
             let res = gcd.allocate_memory_space(
-                AllocateType::Address((i + 1) * UEFI_PAGE_SIZE),
+                AllocateType::Address(
+                    patina::PageFrameNumber::from_base_address((i + 1) * UEFI_PAGE_SIZE)
+                        .expect("page-aligned test address"),
+                ),
                 memory_type,
                 0,
                 NonZeroUsize::MIN,
@@ -1165,7 +1193,9 @@ fn test_gcd_directional_allocation_skips_ineligible_candidates() {
             unsafe { gcd.add_memory_space(GcdMemoryType::SystemMemory, 0x1000, 0x5000, 0) }.unwrap();
             for address in [0x1000, 0x2000, 0x4000, 0x5000] {
                 gcd.allocate_memory_space(
-                    AllocateType::Address(address),
+                    AllocateType::Address(
+                        patina::PageFrameNumber::from_base_address(address).expect("page-aligned test address"),
+                    ),
                     GcdMemoryType::SystemMemory,
                     12,
                     NonZeroUsize::MIN,
@@ -1175,8 +1205,12 @@ fn test_gcd_directional_allocation_skips_ineligible_candidates() {
                 .unwrap();
             }
             for address in [0x2000, 0x4000] {
-                gcd.free_memory_space(address, NonZeroUsize::MIN, MemoryStateTransition::FreePreservingOwnership)
-                    .unwrap();
+                gcd.free_memory_space(
+                    patina::PageFrameNumber::from_base_address(address).expect("page-aligned test address"),
+                    NonZeroUsize::MIN,
+                    MemoryStateTransition::FreePreservingOwnership,
+                )
+                .unwrap();
             }
             let strategy = if top_down { AllocateType::TopDown(None) } else { AllocateType::BottomUp(None) };
             assert_eq!(
@@ -1229,9 +1263,11 @@ fn test_allocate_memory_space_with_no_memory_space_available() {
             );
         }
 
-        for allocate_type in
-            [AllocateType::BottomUp(Some(10_000)), AllocateType::TopDown(Some(10_000)), AllocateType::Address(0x3000)]
-        {
+        for allocate_type in [
+            AllocateType::BottomUp(Some(10_000)),
+            AllocateType::TopDown(Some(10_000)),
+            AllocateType::Address(patina::PageFrameNumber::from_base_address(0x3000).unwrap()),
+        ] {
             assert_eq!(
                 Err(EfiError::NotFound),
                 gcd.allocate_memory_space(
@@ -1334,7 +1370,9 @@ fn test_allocate_memory_space_alignment() {
         assert_eq!(
             Ok(0xa000),
             gcd.allocate_memory_space(
-                AllocateType::Address(0xa000),
+                AllocateType::Address(
+                    patina::PageFrameNumber::from_base_address(0xa000_usize).expect("page-aligned test address")
+                ),
                 GcdMemoryType::SystemMemory,
                 13,
                 NonZeroUsize::MIN,
@@ -1350,7 +1388,9 @@ fn test_allocate_memory_space_alignment() {
         assert_eq!(
             Err(EfiError::NotFound),
             gcd.allocate_memory_space(
-                AllocateType::Address(0xa000),
+                AllocateType::Address(
+                    patina::PageFrameNumber::from_base_address(0xa000_usize).expect("page-aligned test address")
+                ),
                 GcdMemoryType::SystemMemory,
                 13,
                 NonZeroUsize::MIN,
@@ -1430,7 +1470,9 @@ fn test_allocate_memory_space_block_merging() {
         assert_eq!(
             Ok(0x5000),
             gcd.allocate_memory_space(
-                AllocateType::Address(0x5000),
+                AllocateType::Address(
+                    patina::PageFrameNumber::from_base_address(0x5000_usize).expect("page-aligned test address")
+                ),
                 GcdMemoryType::SystemMemory,
                 0,
                 NonZeroUsize::MIN,
@@ -1459,7 +1501,9 @@ fn test_allocate_memory_space_with_address_not_added() {
             Err(EfiError::NotFound),
             crate::gcd::nonzero_page_count_from_size(UEFI_PAGE_SIZE * 2).and_then(|page_count| gcd
                 .allocate_memory_space(
-                    AllocateType::Address(0x1000),
+                    AllocateType::Address(
+                        patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address")
+                    ),
                     GcdMemoryType::SystemMemory,
                     0,
                     page_count,
@@ -1470,7 +1514,9 @@ fn test_allocate_memory_space_with_address_not_added() {
         assert_eq!(
             Err(EfiError::NotFound),
             gcd.allocate_memory_space(
-                AllocateType::Address(0x0),
+                AllocateType::Address(
+                    patina::PageFrameNumber::from_base_address(0x0_usize).expect("page-aligned test address")
+                ),
                 GcdMemoryType::SystemMemory,
                 0,
                 NonZeroUsize::MIN,
@@ -1481,7 +1527,9 @@ fn test_allocate_memory_space_with_address_not_added() {
         assert_eq!(
             Err(EfiError::NotFound),
             gcd.allocate_memory_space(
-                AllocateType::Address(0x2000),
+                AllocateType::Address(
+                    patina::PageFrameNumber::from_base_address(0x2000_usize).expect("page-aligned test address")
+                ),
                 GcdMemoryType::SystemMemory,
                 0,
                 NonZeroUsize::MIN,
@@ -1492,7 +1540,9 @@ fn test_allocate_memory_space_with_address_not_added() {
         assert_eq!(
             Err(EfiError::NotFound),
             gcd.allocate_memory_space(
-                AllocateType::Address(0),
+                AllocateType::Address(
+                    patina::PageFrameNumber::from_base_address(0_usize).expect("page-aligned test address")
+                ),
                 GcdMemoryType::SystemMemory,
                 0,
                 NonZeroUsize::MIN,
@@ -1513,7 +1563,9 @@ fn test_allocate_memory_space_with_address_allocated() {
         assert_eq!(
             Err(EfiError::NotFound),
             gcd.allocate_memory_space(
-                AllocateType::Address(address),
+                AllocateType::Address(
+                    patina::PageFrameNumber::from_base_address(address).expect("page-aligned test address")
+                ),
                 GcdMemoryType::SystemMemory,
                 0,
                 NonZeroUsize::MIN,
@@ -1530,7 +1582,11 @@ fn test_free_memory_space_before_memory_blocks_instantiated() {
         let mut gcd = GCD::new(48);
         assert_eq!(
             Err(EfiError::NotFound),
-            gcd.free_memory_space(0x1000, NonZeroUsize::MIN, MemoryStateTransition::Free)
+            gcd.free_memory_space(
+                patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+                NonZeroUsize::MIN,
+                MemoryStateTransition::Free
+            )
         );
     });
 }
@@ -1548,7 +1604,10 @@ fn test_free_memory_space_outside_processor_range() {
         }
         .unwrap();
         gcd.allocate_memory_space(
-            AllocateType::Address(gcd.maximum_address - UEFI_PAGE_SIZE),
+            AllocateType::Address(
+                patina::PageFrameNumber::from_base_address(gcd.maximum_address - UEFI_PAGE_SIZE)
+                    .expect("page-aligned test address"),
+            ),
             GcdMemoryType::SystemMemory,
             0,
             NonZeroUsize::MIN,
@@ -1562,15 +1621,29 @@ fn test_free_memory_space_outside_processor_range() {
 
         assert_eq!(
             Err(EfiError::Unsupported),
-            gcd.free_memory_space(gcd.maximum_address, NonZeroUsize::MIN, MemoryStateTransition::Free)
+            gcd.free_memory_space(
+                patina::PageFrameNumber::from_base_address(gcd.maximum_address).expect("page-aligned test address"),
+                NonZeroUsize::MIN,
+                MemoryStateTransition::Free
+            )
         );
         assert_eq!(
             Err(EfiError::Unsupported),
-            gcd.free_memory_space(gcd.maximum_address - 99, NonZeroUsize::MIN, MemoryStateTransition::Free)
+            gcd.free_memory_space(
+                patina::PageFrameNumber::from_base_address(gcd.maximum_address - UEFI_PAGE_SIZE)
+                    .expect("page-aligned test address"),
+                NonZeroUsize::new(2).unwrap(),
+                MemoryStateTransition::Free
+            )
         );
         assert_eq!(
             Err(EfiError::Unsupported),
-            gcd.free_memory_space(gcd.maximum_address + 1, NonZeroUsize::MIN, MemoryStateTransition::Free)
+            gcd.free_memory_space(
+                patina::PageFrameNumber::from_base_address(gcd.maximum_address + UEFI_PAGE_SIZE)
+                    .expect("page-aligned test address"),
+                NonZeroUsize::MIN,
+                MemoryStateTransition::Free
+            )
         );
 
         assert_eq!(snapshot, copy_memory_block(&gcd));
@@ -1585,7 +1658,9 @@ fn test_free_memory_space_in_range_not_allocated() {
         // SAFETY: Test-controlled addresses and sizes are used with the GCD initialized by create_gcd or get_memory.
         unsafe { gcd.add_memory_space(GcdMemoryType::SystemMemory, 0x3000, 0x3000, 0) }.unwrap();
         gcd.allocate_memory_space(
-            AllocateType::Address(0x3000),
+            AllocateType::Address(
+                patina::PageFrameNumber::from_base_address(0x3000_usize).expect("page-aligned test address"),
+            ),
             GcdMemoryType::SystemMemory,
             0,
             NonZeroUsize::MIN,
@@ -1596,15 +1671,27 @@ fn test_free_memory_space_in_range_not_allocated() {
 
         assert_eq!(
             Err(EfiError::AccessDenied),
-            gcd.free_memory_space(0x2000, NonZeroUsize::MIN, MemoryStateTransition::Free)
+            gcd.free_memory_space(
+                patina::PageFrameNumber::from_base_address(0x2000_usize).expect("page-aligned test address"),
+                NonZeroUsize::MIN,
+                MemoryStateTransition::Free
+            )
         );
         assert_eq!(
             Err(EfiError::AccessDenied),
-            gcd.free_memory_space(0x4000, NonZeroUsize::MIN, MemoryStateTransition::Free)
+            gcd.free_memory_space(
+                patina::PageFrameNumber::from_base_address(0x4000_usize).expect("page-aligned test address"),
+                NonZeroUsize::MIN,
+                MemoryStateTransition::Free
+            )
         );
         assert_eq!(
             Err(EfiError::AccessDenied),
-            gcd.free_memory_space(0, NonZeroUsize::MIN, MemoryStateTransition::Free)
+            gcd.free_memory_space(
+                patina::PageFrameNumber::from_base_address(0_usize).expect("page-aligned test address"),
+                NonZeroUsize::MIN,
+                MemoryStateTransition::Free
+            )
         );
         // SAFETY: Test-controlled addresses and sizes are used with the GCD initialized by create_gcd or get_memory.
     });
@@ -1620,7 +1707,9 @@ fn test_free_memory_space_when_memory_block_full() {
         crate::gcd::nonzero_page_count_from_size(UEFI_PAGE_SIZE * 2)
             .and_then(|page_count| {
                 gcd.allocate_memory_space(
-                    AllocateType::Address(0x1000000),
+                    AllocateType::Address(
+                        patina::PageFrameNumber::from_base_address(0x1000000_usize).expect("page-aligned test address"),
+                    ),
                     GcdMemoryType::SystemMemory,
                     0,
                     page_count,
@@ -1640,7 +1729,11 @@ fn test_free_memory_space_when_memory_block_full() {
         let memory_blocks_snapshot = copy_memory_block(&gcd);
         assert_eq!(
             Err(EfiError::OutOfResources),
-            gcd.free_memory_space(0x1000000, NonZeroUsize::MIN, MemoryStateTransition::Free)
+            gcd.free_memory_space(
+                patina::PageFrameNumber::from_base_address(0x1000000_usize).expect("page-aligned test address"),
+                NonZeroUsize::MIN,
+                MemoryStateTransition::Free
+            )
         );
         assert_eq!(memory_blocks_snapshot, copy_memory_block(&gcd),);
     });
@@ -1654,7 +1747,9 @@ fn test_free_memory_space_merging() {
         // SAFETY: Test-controlled addresses and sizes are used with the GCD initialized by create_gcd or get_memory.
         unsafe { gcd.add_memory_space(GcdMemoryType::SystemMemory, 0x1000, 0x10000, 0) }.unwrap();
         gcd.allocate_memory_space(
-            AllocateType::Address(0x1000),
+            AllocateType::Address(
+                patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+            ),
             GcdMemoryType::SystemMemory,
             0,
             NonZeroUsize::new(0x10).expect("nonzero page count"),
@@ -1666,19 +1761,31 @@ fn test_free_memory_space_merging() {
         let block_count = gcd.memory_descriptor_count();
         assert_eq!(
             Ok(()),
-            gcd.free_memory_space(0x1000, NonZeroUsize::MIN, MemoryStateTransition::Free),
+            gcd.free_memory_space(
+                patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+                NonZeroUsize::MIN,
+                MemoryStateTransition::Free
+            ),
             "Free beginning of a block."
         );
         assert_eq!(block_count + 1, gcd.memory_descriptor_count());
         assert_eq!(
             Ok(()),
-            gcd.free_memory_space(0x5000, NonZeroUsize::MIN, MemoryStateTransition::Free),
+            gcd.free_memory_space(
+                patina::PageFrameNumber::from_base_address(0x5000_usize).expect("page-aligned test address"),
+                NonZeroUsize::MIN,
+                MemoryStateTransition::Free
+            ),
             "Free in the middle of a block"
         );
         assert_eq!(block_count + 3, gcd.memory_descriptor_count());
         assert_eq!(
             Ok(()),
-            gcd.free_memory_space(0x9000, NonZeroUsize::MIN, MemoryStateTransition::Free),
+            gcd.free_memory_space(
+                patina::PageFrameNumber::from_base_address(0x9000_usize).expect("page-aligned test address"),
+                NonZeroUsize::MIN,
+                MemoryStateTransition::Free
+            ),
             "Free at the end of a block"
         );
         assert_eq!(block_count + 5, gcd.memory_descriptor_count());
@@ -1687,7 +1794,7 @@ fn test_free_memory_space_merging() {
         assert_eq!(
             Ok(()),
             gcd.free_memory_space(
-                0x2000,
+                patina::PageFrameNumber::from_base_address(0x2000_usize).expect("page-aligned test address"),
                 NonZeroUsize::new(0x2).expect("nonzero page count"),
                 MemoryStateTransition::Free
             )
@@ -1699,14 +1806,28 @@ fn test_free_memory_space_merging() {
         assert_eq!(0, mb.as_ref().base_address);
         assert_eq!(0x1000, mb.as_ref().length);
 
-        assert_eq!(Ok(()), gcd.free_memory_space(0x6000, NonZeroUsize::MIN, MemoryStateTransition::Free));
+        assert_eq!(
+            Ok(()),
+            gcd.free_memory_space(
+                patina::PageFrameNumber::from_base_address(0x6000_usize).expect("page-aligned test address"),
+                NonZeroUsize::MIN,
+                MemoryStateTransition::Free
+            )
+        );
         assert_eq!(block_count, gcd.memory_descriptor_count());
         let blocks = copy_memory_block(&gcd);
         let mb = blocks[2];
         assert_eq!(0x4000, mb.as_ref().base_address);
         assert_eq!(0x1000, mb.as_ref().length);
 
-        assert_eq!(Ok(()), gcd.free_memory_space(0x8000, NonZeroUsize::MIN, MemoryStateTransition::Free));
+        assert_eq!(
+            Ok(()),
+            gcd.free_memory_space(
+                patina::PageFrameNumber::from_base_address(0x8000_usize).expect("page-aligned test address"),
+                NonZeroUsize::MIN,
+                MemoryStateTransition::Free
+            )
+        );
         assert_eq!(block_count, gcd.memory_descriptor_count());
         let blocks = copy_memory_block(&gcd);
         let mb = blocks[4];
@@ -1729,7 +1850,11 @@ fn test_set_memory_space_attributes_with_invalid_parameters() {
         };
         assert_eq!(
             Err(EfiError::NotReady),
-            gcd.set_memory_space_attributes(0, NonZeroUsize::new(0x50).expect("nonzero page count"), 0b1111)
+            gcd.set_memory_space_attributes(
+                patina::PageFrameNumber::from_base_address(0_usize).expect("page-aligned test address"),
+                NonZeroUsize::new(0x50).expect("nonzero page count"),
+                0b1111
+            )
         );
 
         let (mut gcd, _) = create_gcd();
@@ -1737,19 +1862,11 @@ fn test_set_memory_space_attributes_with_invalid_parameters() {
         // Test that setting memory space attributes on more space than is available is an error
         assert_eq!(
             Err(EfiError::Unsupported),
-            gcd.set_memory_space_attributes(0x100000000000000, NonZeroUsize::MIN, 0b1111)
-        );
-
-        // Test that a non-page aligned address returns invalid parameter
-        assert_eq!(
-            Err(EfiError::InvalidParameter),
-            gcd.set_memory_space_attributes(0xFFFFFFFF, NonZeroUsize::MIN, efi::MEMORY_WB)
-        );
-
-        // Test that a non-page aligned address with the runtime attribute set returns invalid parameter
-        assert_eq!(
-            Err(EfiError::InvalidParameter),
-            gcd.set_memory_space_attributes(0xFFFFFFFF, NonZeroUsize::MIN, efi::MEMORY_RUNTIME | efi::MEMORY_WB) // SAFETY: Test-controlled addresses and sizes are used with the GCD initialized by create_gcd or get_memory.
+            gcd.set_memory_space_attributes(
+                patina::PageFrameNumber::from_base_address(0x100000000000000_usize).expect("page-aligned test address"),
+                NonZeroUsize::MIN,
+                0b1111
+            )
         );
     });
 }
@@ -1774,17 +1891,25 @@ fn test_set_capabilities_and_attributes() {
         // Trying to set capabilities where the range falls outside a block should return unsupported
         assert_eq!(
             Err(EfiError::Unsupported),
-            gcd.set_memory_space_capabilities(0x1000, NonZeroUsize::new(0x3).expect("nonzero page count"), 0b1111)
+            gcd.set_memory_space_capabilities(
+                patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+                NonZeroUsize::new(0x3).expect("nonzero page count"),
+                0b1111
+            )
         );
         // System memory is added with a default WB attribute, so the new capabilities must continue to support it.
         gcd.set_memory_space_capabilities(
-            0x1000,
+            patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
             NonZeroUsize::new(0x2).expect("nonzero page count"),
             efi::MEMORY_RP | efi::MEMORY_RO | efi::MEMORY_XP | efi::MEMORY_WB,
         )
         .unwrap();
-        gcd.set_gcd_memory_attributes(0x1000, NonZeroUsize::new(0x2).expect("nonzero page count"), efi::MEMORY_RO)
-            .unwrap();
+        gcd.set_gcd_memory_attributes(
+            patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+            NonZeroUsize::new(0x2).expect("nonzero page count"),
+            efi::MEMORY_RO,
+        )
+        .unwrap();
     });
 }
 
@@ -1806,13 +1931,18 @@ fn test_set_attributes_panic() {
         )
         .unwrap();
         gcd.set_memory_space_capabilities(
-            0,
+            patina::PageFrameNumber::from_base_address(0_usize).expect("page-aligned test address"),
             NonZeroUsize::new(0x2).expect("nonzero page count"),
             efi::MEMORY_RP | efi::MEMORY_RO,
         )
         .unwrap();
         // Trying to set attributes where the range falls outside a block should panic in debug case
-        gcd.set_memory_space_attributes(0, NonZeroUsize::new(0x3).expect("nonzero page count"), 0b1).unwrap();
+        gcd.set_memory_space_attributes(
+            patina::PageFrameNumber::from_base_address(0_usize).expect("page-aligned test address"),
+            NonZeroUsize::new(0x3).expect("nonzero page count"),
+            0b1,
+        )
+        .unwrap();
     });
 }
 
@@ -1872,7 +2002,7 @@ fn test_block_split_when_memory_blocks_full() {
         // Use the first allocated address to ensure we're working with a valid allocated block
         let first_allocated = allocated_addresses[0];
         let capabilities_result = gcd.set_memory_space_capabilities(
-            first_allocated,
+            patina::PageFrameNumber::from_base_address(first_allocated).expect("page-aligned test address"),
             NonZeroUsize::MIN,
             efi::MEMORY_RP | efi::MEMORY_RO | efi::MEMORY_XP,
         );
@@ -2136,7 +2266,13 @@ fn create_gcd() -> (GCD, usize) {
     unsafe {
         crate::gcd::nonzero_page_count_from_size(MEMORY_BLOCK_SLICE_SIZE)
             .and_then(|page_count| {
-                gcd.init_memory_blocks(GcdMemoryType::SystemMemory, address, page_count, efi::MEMORY_WB, efi::MEMORY_WB)
+                gcd.init_memory_blocks(
+                    GcdMemoryType::SystemMemory,
+                    patina::PageFrameNumber::from_base_address(address).expect("page-aligned test address"),
+                    page_count,
+                    efi::MEMORY_WB,
+                    efi::MEMORY_WB,
+                )
             })
             .unwrap();
     }
@@ -2188,7 +2324,9 @@ fn spin_locked_allocator_should_error_if_not_initialized() {
         assert_eq!(add_result, Err(EfiError::NotReady));
 
         let allocate_result = GCD.allocate_memory_space(
-            AllocateType::Address(0),
+            AllocateType::Address(
+                patina::PageFrameNumber::from_base_address(0_usize).expect("page-aligned test address"),
+            ),
             GcdMemoryType::SystemMemory,
             0,
             NonZeroUsize::MIN,
@@ -2197,7 +2335,10 @@ fn spin_locked_allocator_should_error_if_not_initialized() {
         );
         assert_eq!(allocate_result, Err(EfiError::NotReady));
 
-        let free_result = GCD.free_memory_space(0, NonZeroUsize::MIN);
+        let free_result = GCD.free_memory_space(
+            patina::PageFrameNumber::from_base_address(0_usize).expect("page-aligned test address"),
+            NonZeroUsize::MIN,
+        );
         assert_eq!(free_result, Err(EfiError::NotReady));
 
         let remove_result = GCD.remove_memory_space(0, 10);
@@ -2214,7 +2355,12 @@ fn test_gcd_contention_returns_errors_and_terminates_iteration() {
         test_support::assert_checked_lock_failure(|| gcd.memory_descriptor_count(), Err(EfiError::AccessDenied));
         test_support::assert_checked_lock_failure(|| gcd.lock_memory_space(), Err(EfiError::AccessDenied));
         test_support::assert_checked_lock_failure(
-            || gcd.free_memory_space(0x1000, NonZeroUsize::MIN),
+            || {
+                gcd.free_memory_space(
+                    patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+                    NonZeroUsize::MIN,
+                )
+            },
             Err(EfiError::AccessDenied),
         );
         test_support::assert_checked_lock_failure(
@@ -2253,7 +2399,7 @@ fn test_gcd_paging_contention_preserves_attributes_and_aliases() {
                 .and_then(|page_count| {
                     gcd.init_memory_blocks(
                         GcdMemoryType::SystemMemory,
-                        address,
+                        patina::PageFrameNumber::from_base_address(address).expect("page-aligned test address"),
                         page_count,
                         efi::MEMORY_WB,
                         efi::CACHE_ATTRIBUTE_MASK | efi::MEMORY_ACCESS_MASK,
@@ -2267,7 +2413,13 @@ fn test_gcd_paging_contention_preserves_attributes_and_aliases() {
             .attributes;
         let guard = gcd.page_table.checked_lock().expect("test page table unlocked");
         test_support::assert_checked_lock_failure(
-            || gcd.set_memory_space_attributes(address, 1, efi::MEMORY_WB | efi::MEMORY_XP),
+            || {
+                gcd.set_memory_space_attributes(
+                    patina::PageFrameNumber::from_base_address(address).expect("page-aligned test address"),
+                    1,
+                    efi::MEMORY_WB | efi::MEMORY_XP,
+                )
+            },
             Err(EfiError::AccessDenied),
         );
         assert_eq!(
@@ -2277,15 +2429,35 @@ fn test_gcd_paging_contention_preserves_attributes_and_aliases() {
             original
         );
         test_support::assert_checked_lock_failure(
-            || gcd.map_aliased_memory_region(0x1000, 0x2000, NonZeroUsize::MIN, efi::MEMORY_WB),
+            || {
+                gcd.map_aliased_memory_region(
+                    patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+                    patina::PageFrameNumber::from_base_address(0x2000_usize).expect("page-aligned test address"),
+                    NonZeroUsize::MIN,
+                    efi::MEMORY_WB,
+                )
+            },
             Err(EfiError::AccessDenied),
         );
-        assert_eq!(gcd.unmap_aliased_memory_region(0x1000, NonZeroUsize::MIN), Err(EfiError::NotFound));
+        assert_eq!(
+            gcd.unmap_aliased_memory_region(
+                patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+                NonZeroUsize::MIN
+            ),
+            Err(EfiError::NotFound)
+        );
         drop(guard);
         assert!(gcd.get_aliased_mappings().is_empty());
         let guard = gcd.aliased_mappings.checked_lock().expect("test aliases unlocked");
         test_support::assert_checked_lock_failure(
-            || gcd.map_aliased_memory_region(0x1000, 0x2000, NonZeroUsize::MIN, efi::MEMORY_WB),
+            || {
+                gcd.map_aliased_memory_region(
+                    patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+                    patina::PageFrameNumber::from_base_address(0x2000_usize).expect("page-aligned test address"),
+                    NonZeroUsize::MIN,
+                    efi::MEMORY_WB,
+                )
+            },
             Err(EfiError::AccessDenied),
         );
         drop(guard);
@@ -2342,7 +2514,7 @@ fn spin_locked_allocator_init_should_initialize() {
         unsafe {
             GCD.init_memory_blocks(
                 GcdMemoryType::SystemMemory,
-                address,
+                patina::PageFrameNumber::from_base_address(address).expect("page-aligned test address"),
                 crate::gcd::nonzero_page_count_from_size(MEMORY_BLOCK_SLICE_SIZE).unwrap(),
                 efi::MEMORY_WB,
                 efi::MEMORY_WB,
@@ -2379,7 +2551,7 @@ fn callback_should_fire_when_map_changes() {
                 .and_then(|page_count| {
                     GCD.init_memory_blocks(
                         GcdMemoryType::SystemMemory,
-                        address,
+                        patina::PageFrameNumber::from_base_address(address).expect("page-aligned test address"),
                         page_count,
                         efi::MEMORY_WB,
                         efi::MEMORY_WB,
@@ -2421,7 +2593,8 @@ fn test_spin_locked_set_attributes_capabilities() {
                 .and_then(|page_count| {
                     GCD.init_memory_blocks(
                         GcdMemoryType::SystemMemory,
-                        address,
+                        patina::PageFrameNumber::from_base_address((address) as usize)
+                            .expect("page-aligned test address"),
                         page_count,
                         efi::MEMORY_WB,
                         efi::MEMORY_WB,
@@ -2430,7 +2603,7 @@ fn test_spin_locked_set_attributes_capabilities() {
                 .unwrap();
         }
         GCD.set_memory_space_capabilities(
-            address,
+            patina::PageFrameNumber::from_base_address((address) as usize).expect("page-aligned test address"),
             NonZeroUsize::MIN,
             efi::MEMORY_RP | efi::MEMORY_RO | efi::MEMORY_XP | efi::MEMORY_WB,
         )
@@ -2456,7 +2629,7 @@ fn allocate_bottom_up_should_allocate_increasing_addresses() {
                 .and_then(|page_count| {
                     GCD.init_memory_blocks(
                         GcdMemoryType::SystemMemory,
-                        base as usize,
+                        patina::PageFrameNumber::from_base_address(base as usize).expect("page-aligned test address"),
                         page_count,
                         efi::MEMORY_WB,
                         efi::MEMORY_WB,
@@ -2506,7 +2679,7 @@ fn allocate_top_down_should_allocate_decreasing_addresses() {
                 .and_then(|page_count| {
                     GCD.init_memory_blocks(
                         GcdMemoryType::SystemMemory,
-                        base as usize,
+                        patina::PageFrameNumber::from_base_address(base as usize).expect("page-aligned test address"),
                         page_count,
                         efi::MEMORY_WB,
                         efi::MEMORY_WB,
@@ -2592,7 +2765,9 @@ fn test_allocate_page_zero_should_fail() {
 
         // Try to allocate page 0 explicitly. This should pass as Patina DXE Core needs to allocate by address
         let res = gcd.allocate_memory_space(
-            AllocateType::Address(0),
+            AllocateType::Address(
+                patina::PageFrameNumber::from_base_address(0_usize).expect("page-aligned test address"),
+            ),
             GcdMemoryType::SystemMemory,
             0,
             NonZeroUsize::MIN,
@@ -2639,13 +2814,19 @@ fn test_prioritize_32_bit_memory_top_down() {
 
         // Free the memory to check the next condition.
         gcd.free_memory_space(
-            SIZE_4GB - 0x10000,
+            patina::PageFrameNumber::from_base_address(SIZE_4GB - 0x10000).expect("page-aligned test address"),
             NonZeroUsize::new(0x10).expect("nonzero page count"),
             MemoryStateTransition::Free,
         )
         .unwrap();
         crate::gcd::nonzero_page_count_from_size(SIZE_4GB)
-            .and_then(|page_count| gcd.free_memory_space(SIZE_4GB, page_count, MemoryStateTransition::Free))
+            .and_then(|page_count| {
+                gcd.free_memory_space(
+                    patina::PageFrameNumber::from_base_address(SIZE_4GB).expect("page-aligned test address"),
+                    page_count,
+                    MemoryStateTransition::Free,
+                )
+            })
             .unwrap();
 
         // Check that a sufficiently large allocation will straddle the boundary.
@@ -2680,7 +2861,7 @@ fn test_spin_locked_gcd_debug_and_display() {
                 .and_then(|page_count| {
                     GCD.init_memory_blocks(
                         GcdMemoryType::SystemMemory,
-                        address,
+                        patina::PageFrameNumber::from_base_address(address).expect("page-aligned test address"),
                         page_count,
                         efi::MEMORY_WB,
                         efi::MEMORY_WB,
@@ -2728,7 +2909,7 @@ fn paging_allocator_new_and_basic_alloc() {
                 .and_then(|page_count| {
                     GCD.init_memory_blocks(
                         GcdMemoryType::SystemMemory,
-                        base as usize,
+                        patina::PageFrameNumber::from_base_address(base as usize).expect("page-aligned test address"),
                         page_count,
                         efi::MEMORY_WB,
                         efi::MEMORY_WB,
@@ -2781,7 +2962,7 @@ fn paging_allocator_exhaustion_asserts() {
                 .and_then(|page_count| {
                     GCD.init_memory_blocks(
                         GcdMemoryType::SystemMemory,
-                        base as usize,
+                        patina::PageFrameNumber::from_base_address(base as usize).expect("page-aligned test address"),
                         page_count,
                         efi::MEMORY_WB,
                         efi::MEMORY_WB,
@@ -2811,7 +2992,9 @@ fn test_get_memory_descriptors_allocated_filter() {
         unsafe { gcd.add_memory_space(GcdMemoryType::SystemMemory, 0, 2 * SIZE_4GB, 0) }.unwrap();
 
         gcd.allocate_memory_space(
-            AllocateType::Address(0x5000),
+            AllocateType::Address(
+                patina::PageFrameNumber::from_base_address(0x5000_usize).expect("page-aligned test address"),
+            ),
             GcdMemoryType::SystemMemory,
             UEFI_PAGE_SHIFT,
             NonZeroUsize::new(0x4).expect("nonzero page count"),
@@ -2820,7 +3003,9 @@ fn test_get_memory_descriptors_allocated_filter() {
         )
         .unwrap();
         gcd.allocate_memory_space(
-            AllocateType::Address(0x9000),
+            AllocateType::Address(
+                patina::PageFrameNumber::from_base_address(0x9000_usize).expect("page-aligned test address"),
+            ),
             GcdMemoryType::SystemMemory,
             UEFI_PAGE_SHIFT,
             NonZeroUsize::new(0x2).expect("nonzero page count"),
@@ -2917,7 +3102,9 @@ fn test_get_memory_descriptors_free_filter() {
         }
         // Allocate part of the system memory so that an allocated block is present to exclude.
         gcd.allocate_memory_space(
-            AllocateType::Address(0x14000),
+            AllocateType::Address(
+                patina::PageFrameNumber::from_base_address(0x14000_usize).expect("page-aligned test address"),
+            ),
             GcdMemoryType::SystemMemory,
             UEFI_PAGE_SHIFT,
             NonZeroUsize::MIN,
@@ -2982,7 +3169,9 @@ fn test_get_memory_descriptors_free_any_type_filter() {
         }
         // Allocate part of the system memory so that an allocated block is present to exclude.
         gcd.allocate_memory_space(
-            AllocateType::Address(0x14000),
+            AllocateType::Address(
+                patina::PageFrameNumber::from_base_address(0x14000_usize).expect("page-aligned test address"),
+            ),
             GcdMemoryType::SystemMemory,
             UEFI_PAGE_SHIFT,
             NonZeroUsize::MIN,
@@ -3016,7 +3205,9 @@ fn test_get_memory_descriptors_mmio_and_reserved_includes_allocated() {
         }
         // Allocate part of the MMIO region so both an allocated and unallocated MMIO block exist.
         gcd.allocate_memory_space(
-            AllocateType::Address(0x2000),
+            AllocateType::Address(
+                patina::PageFrameNumber::from_base_address(0x2000_usize).expect("page-aligned test address"),
+            ),
             GcdMemoryType::MemoryMappedIo,
             UEFI_PAGE_SHIFT,
             NonZeroUsize::MIN,
@@ -3059,7 +3250,8 @@ fn test_init_paging_maps_allocated_and_mmio_regions() {
                 .and_then(|page_count| {
                     GCD.init_memory_blocks(
                         GcdMemoryType::SystemMemory,
-                        address,
+                        patina::PageFrameNumber::from_base_address((address) as usize)
+                            .expect("page-aligned test address"),
                         page_count,
                         efi::MEMORY_WB,
                         efi::CACHE_ATTRIBUTE_MASK | efi::MEMORY_ACCESS_MASK,
@@ -3082,18 +3274,30 @@ fn test_init_paging_maps_allocated_and_mmio_regions() {
             .unwrap();
         }
 
-        let r = crate::gcd::nonzero_page_count_from_size(MEMORY_BLOCK_SLICE_SIZE * 99)
-            .and_then(|page_count| GCD.set_memory_space_attributes(address, page_count.get(), efi::MEMORY_WB));
+        let r = crate::gcd::nonzero_page_count_from_size(MEMORY_BLOCK_SLICE_SIZE * 99).and_then(|page_count| {
+            GCD.set_memory_space_attributes(
+                patina::PageFrameNumber::from_base_address((address) as usize).expect("page-aligned test address"),
+                page_count.get(),
+                efi::MEMORY_WB,
+            )
+        });
         assert_eq!(r, Err(EfiError::NotReady));
 
-        let r = GCD.set_memory_space_attributes(0x1000, 1, efi::MEMORY_UC);
+        let r = GCD.set_memory_space_attributes(
+            patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+            1,
+            efi::MEMORY_UC,
+        );
         assert_eq!(r, Err(EfiError::NotReady));
 
         let pool_region = address + MEMORY_BLOCK_SLICE_SIZE * 98 - UEFI_PAGE_SIZE * 3;
         crate::gcd::nonzero_page_count_from_size(UEFI_PAGE_SIZE * 3)
             .and_then(|page_count| {
                 GCD.allocate_memory_space(
-                    AllocateType::Address(pool_region),
+                    AllocateType::Address(
+                        patina::PageFrameNumber::from_base_address((pool_region) as usize)
+                            .expect("page-aligned test address"),
+                    ),
                     GcdMemoryType::SystemMemory,
                     UEFI_PAGE_SHIFT,
                     page_count,
@@ -3104,7 +3308,12 @@ fn test_init_paging_maps_allocated_and_mmio_regions() {
             .unwrap();
         let retired_pool_page = pool_region + UEFI_PAGE_SIZE;
         assert_eq!(
-            GCD.set_memory_space_attributes(retired_pool_page, 1, efi::MEMORY_WB | efi::MEMORY_XP | efi::MEMORY_RP,),
+            GCD.set_memory_space_attributes(
+                patina::PageFrameNumber::from_base_address((retired_pool_page) as usize)
+                    .expect("page-aligned test address"),
+                1,
+                efi::MEMORY_WB | efi::MEMORY_XP | efi::MEMORY_RP,
+            ),
             Err(EfiError::NotReady)
         );
 
@@ -3261,7 +3470,8 @@ fn test_set_paging_attributes_with_page_table() {
                 .and_then(|page_count| {
                     GCD.init_memory_blocks(
                         GcdMemoryType::SystemMemory,
-                        address,
+                        patina::PageFrameNumber::from_base_address((address) as usize)
+                            .expect("page-aligned test address"),
                         page_count,
                         efi::MEMORY_WB,
                         efi::MEMORY_WB,
@@ -3280,8 +3490,13 @@ fn test_set_paging_attributes_with_page_table() {
         let length: usize = 0x1000;
         let attributes = MemoryAttributes::Writeback.bits();
 
-        let result = crate::gcd::nonzero_page_count_from_size(length)
-            .and_then(|page_count| GCD.set_paging_attributes(base_address, page_count, attributes));
+        let result = crate::gcd::nonzero_page_count_from_size(length).and_then(|page_count| {
+            GCD.set_paging_attributes(
+                patina::PageFrameNumber::from_base_address((base_address) as usize).expect("page-aligned test address"),
+                page_count,
+                attributes,
+            )
+        });
         assert!(result.is_ok());
 
         // Manually drop the page table to release the reference
@@ -3317,7 +3532,14 @@ fn test_map_aliased_memory_region() {
         mock_table.borrow_mut().fail_next_map_aliased_memory_region(PagingError::OutOfResources);
         assert_eq!(
             crate::gcd::nonzero_page_count_from_size((length) as usize).and_then(|page_count| {
-                GCD.map_aliased_memory_region(virtual_address, physical_address, page_count, attributes)
+                GCD.map_aliased_memory_region(
+                    patina::PageFrameNumber::from_base_address((virtual_address) as usize)
+                        .expect("page-aligned test address"),
+                    patina::PageFrameNumber::from_base_address((physical_address) as usize)
+                        .expect("page-aligned test address"),
+                    page_count,
+                    attributes,
+                )
             }),
             Err(EfiError::OutOfResources)
         );
@@ -3326,7 +3548,14 @@ fn test_map_aliased_memory_region() {
         mock_table.borrow_mut().fail_next_map_aliased_memory_region(PagingError::NoMapping);
         assert_eq!(
             crate::gcd::nonzero_page_count_from_size((length) as usize).and_then(|page_count| {
-                GCD.map_aliased_memory_region(virtual_address, physical_address, page_count, attributes)
+                GCD.map_aliased_memory_region(
+                    patina::PageFrameNumber::from_base_address((virtual_address) as usize)
+                        .expect("page-aligned test address"),
+                    patina::PageFrameNumber::from_base_address((physical_address) as usize)
+                        .expect("page-aligned test address"),
+                    page_count,
+                    attributes,
+                )
             }),
             Err(EfiError::NoMapping)
         );
@@ -3334,7 +3563,14 @@ fn test_map_aliased_memory_region() {
         mock_table.borrow_mut().fail_next_map_aliased_memory_region(PagingError::InternalError);
         assert_eq!(
             crate::gcd::nonzero_page_count_from_size((length) as usize).and_then(|page_count| {
-                GCD.map_aliased_memory_region(virtual_address, physical_address, page_count, attributes)
+                GCD.map_aliased_memory_region(
+                    patina::PageFrameNumber::from_base_address((virtual_address) as usize)
+                        .expect("page-aligned test address"),
+                    patina::PageFrameNumber::from_base_address((physical_address) as usize)
+                        .expect("page-aligned test address"),
+                    page_count,
+                    attributes,
+                )
             }),
             Err(EfiError::InvalidParameter)
         );
@@ -3342,7 +3578,14 @@ fn test_map_aliased_memory_region() {
 
         assert_eq!(
             crate::gcd::nonzero_page_count_from_size((length) as usize).and_then(|page_count| {
-                GCD.map_aliased_memory_region(virtual_address, physical_address, page_count, attributes)
+                GCD.map_aliased_memory_region(
+                    patina::PageFrameNumber::from_base_address((virtual_address) as usize)
+                        .expect("page-aligned test address"),
+                    patina::PageFrameNumber::from_base_address((physical_address) as usize)
+                        .expect("page-aligned test address"),
+                    page_count,
+                    attributes,
+                )
             }),
             Ok(())
         );
@@ -3383,7 +3626,14 @@ fn test_map_aliased_memory_region_preserves_aliases_across_growth() {
             let remaining_capacity = old_capacity - expected.len();
 
             assert_eq!(
-                gcd.map_aliased_memory_region(virtual_address, physical_address, NonZeroUsize::MIN, attributes),
+                gcd.map_aliased_memory_region(
+                    patina::PageFrameNumber::from_base_address((virtual_address) as usize)
+                        .expect("page-aligned test address"),
+                    patina::PageFrameNumber::from_base_address((physical_address) as usize)
+                        .expect("page-aligned test address"),
+                    NonZeroUsize::MIN,
+                    attributes
+                ),
                 Ok(())
             );
             expected.push(AliasedMapping { virtual_address, physical_address, length: 0x1000, attributes });
@@ -3428,14 +3678,25 @@ fn test_unmap_aliased_memory_region() {
         let length: u64 = 0x20_0000;
         crate::gcd::nonzero_page_count_from_size((length) as usize)
             .and_then(|page_count| {
-                GCD.map_aliased_memory_region(virtual_address, physical_address, page_count, efi::MEMORY_WB)
+                GCD.map_aliased_memory_region(
+                    patina::PageFrameNumber::from_base_address((virtual_address) as usize)
+                        .expect("page-aligned test address"),
+                    patina::PageFrameNumber::from_base_address((physical_address) as usize)
+                        .expect("page-aligned test address"),
+                    page_count,
+                    efi::MEMORY_WB,
+                )
             })
             .unwrap();
 
         mock_table.borrow_mut().fail_next_unmap_memory_region(PagingError::OutOfResources);
         assert_eq!(
-            crate::gcd::nonzero_page_count_from_size((length) as usize)
-                .and_then(|page_count| GCD.unmap_aliased_memory_region(virtual_address, page_count)),
+            crate::gcd::nonzero_page_count_from_size((length) as usize).and_then(|page_count| GCD
+                .unmap_aliased_memory_region(
+                    patina::PageFrameNumber::from_base_address((virtual_address) as usize)
+                        .expect("page-aligned test address"),
+                    page_count
+                )),
             Err(EfiError::OutOfResources)
         );
         assert_eq!(
@@ -3445,28 +3706,44 @@ fn test_unmap_aliased_memory_region() {
 
         mock_table.borrow_mut().fail_next_unmap_memory_region(PagingError::NoMapping);
         assert_eq!(
-            crate::gcd::nonzero_page_count_from_size((length) as usize)
-                .and_then(|page_count| GCD.unmap_aliased_memory_region(virtual_address, page_count)),
+            crate::gcd::nonzero_page_count_from_size((length) as usize).and_then(|page_count| GCD
+                .unmap_aliased_memory_region(
+                    patina::PageFrameNumber::from_base_address((virtual_address) as usize)
+                        .expect("page-aligned test address"),
+                    page_count
+                )),
             Err(EfiError::NoMapping)
         );
 
         mock_table.borrow_mut().fail_next_unmap_memory_region(PagingError::InternalError);
         assert_eq!(
-            crate::gcd::nonzero_page_count_from_size((length) as usize)
-                .and_then(|page_count| GCD.unmap_aliased_memory_region(virtual_address, page_count)),
+            crate::gcd::nonzero_page_count_from_size((length) as usize).and_then(|page_count| GCD
+                .unmap_aliased_memory_region(
+                    patina::PageFrameNumber::from_base_address((virtual_address) as usize)
+                        .expect("page-aligned test address"),
+                    page_count
+                )),
             Err(EfiError::InvalidParameter)
         );
 
         assert_eq!(
-            crate::gcd::nonzero_page_count_from_size((length) as usize)
-                .and_then(|page_count| GCD.unmap_aliased_memory_region(virtual_address, page_count)),
+            crate::gcd::nonzero_page_count_from_size((length) as usize).and_then(|page_count| GCD
+                .unmap_aliased_memory_region(
+                    patina::PageFrameNumber::from_base_address((virtual_address) as usize)
+                        .expect("page-aligned test address"),
+                    page_count
+                )),
             Ok(())
         );
         assert!(GCD.get_aliased_mappings().is_empty());
         assert_eq!(mock_table.borrow().get_unmapped_regions(), vec![(virtual_address, length)]);
         assert_eq!(
-            crate::gcd::nonzero_page_count_from_size((length) as usize)
-                .and_then(|page_count| GCD.unmap_aliased_memory_region(virtual_address, page_count)),
+            crate::gcd::nonzero_page_count_from_size((length) as usize).and_then(|page_count| GCD
+                .unmap_aliased_memory_region(
+                    patina::PageFrameNumber::from_base_address((virtual_address) as usize)
+                        .expect("page-aligned test address"),
+                    page_count
+                )),
             Err(EfiError::NotFound)
         );
     });
@@ -3488,7 +3765,8 @@ fn test_set_paging_attributes_cache_attributes() {
                 .and_then(|page_count| {
                     GCD.init_memory_blocks(
                         GcdMemoryType::SystemMemory,
-                        address,
+                        patina::PageFrameNumber::from_base_address((address) as usize)
+                            .expect("page-aligned test address"),
                         page_count,
                         efi::MEMORY_WB,
                         efi::MEMORY_WB,
@@ -3508,19 +3786,31 @@ fn test_set_paging_attributes_cache_attributes() {
 
         // Test Uncacheable
         let result = crate::gcd::nonzero_page_count_from_size(length).and_then(|page_count| {
-            GCD.set_paging_attributes(base_address, page_count, MemoryAttributes::Uncached.bits())
+            GCD.set_paging_attributes(
+                patina::PageFrameNumber::from_base_address((base_address) as usize).expect("page-aligned test address"),
+                page_count,
+                MemoryAttributes::Uncached.bits(),
+            )
         });
         assert!(result.is_ok());
 
         // Test WriteThrough - should overwrite the previous mapping
         let result = crate::gcd::nonzero_page_count_from_size(length).and_then(|page_count| {
-            GCD.set_paging_attributes(base_address, page_count, MemoryAttributes::WriteThrough.bits())
+            GCD.set_paging_attributes(
+                patina::PageFrameNumber::from_base_address((base_address) as usize).expect("page-aligned test address"),
+                page_count,
+                MemoryAttributes::WriteThrough.bits(),
+            )
         });
         assert!(result.is_ok());
 
         // Test WriteCombining - should overwrite again
         let result = crate::gcd::nonzero_page_count_from_size(length).and_then(|page_count| {
-            GCD.set_paging_attributes(base_address, page_count, MemoryAttributes::WriteCombining.bits())
+            GCD.set_paging_attributes(
+                patina::PageFrameNumber::from_base_address((base_address) as usize).expect("page-aligned test address"),
+                page_count,
+                MemoryAttributes::WriteCombining.bits(),
+            )
         });
         assert!(result.is_ok());
 
@@ -3555,8 +3845,13 @@ fn test_set_paging_attributes_no_page_table() {
         let length: usize = 0x1000;
         let attributes = MemoryAttributes::Writeback.bits();
 
-        let result = crate::gcd::nonzero_page_count_from_size(length)
-            .and_then(|page_count| GCD.set_paging_attributes(base_address, page_count, attributes));
+        let result = crate::gcd::nonzero_page_count_from_size(length).and_then(|page_count| {
+            GCD.set_paging_attributes(
+                patina::PageFrameNumber::from_base_address(base_address).expect("page-aligned test address"),
+                page_count,
+                attributes,
+            )
+        });
         assert_eq!(result.unwrap_err(), EfiError::NotReady);
     });
 }
@@ -3592,7 +3887,14 @@ fn assert_paging_cache_change_notification(
         let mock_table = Rc::new(RefCell::new(MockPageTable::new()));
         mock_table.borrow_mut().set_cache_attribute_source(source);
         if let Some(attributes) = old_attributes {
-            mock_table.borrow_mut().map_memory_region(0x1000, NonZeroUsize::MIN, attributes).unwrap();
+            mock_table
+                .borrow_mut()
+                .map_memory_region(
+                    patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+                    NonZeroUsize::MIN,
+                    attributes,
+                )
+                .unwrap();
         }
         *GCD.page_table.checked_lock().expect("test page table unlocked") =
             Some(Box::new(MockPageTableWrapper::new(Rc::clone(&mock_table))));
@@ -3615,7 +3917,14 @@ fn assert_paging_cache_change_notification(
 
         let high_lock = tpl_mutex::TplMutex::new(efi::TPL_HIGH_LEVEL, (), "cache_change_test");
         let high_guard = high_lock.checked_lock().expect("test high-TPL lock available");
-        assert_eq!(GCD.set_paging_attributes(0x1000, NonZeroUsize::MIN, new_attributes.bits()), Ok(()));
+        assert_eq!(
+            GCD.set_paging_attributes(
+                patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+                NonZeroUsize::MIN,
+                new_attributes.bits()
+            ),
+            Ok(())
+        );
         assert_eq!(
             events::checked_tpl_raise(efi::TPL_HIGH_LEVEL).expect("test TPL raise should succeed"),
             efi::TPL_HIGH_LEVEL
@@ -3713,7 +4022,8 @@ fn test_set_memory_space_attributes_preserves_requested_cache_attributes() {
                 .and_then(|page_count| {
                     GCD.init_memory_blocks(
                         GcdMemoryType::SystemMemory,
-                        address,
+                        patina::PageFrameNumber::from_base_address((address) as usize)
+                            .expect("page-aligned test address"),
                         page_count,
                         efi::MEMORY_WB,
                         efi::CACHE_ATTRIBUTE_MASK | efi::MEMORY_ACCESS_MASK,
@@ -3728,7 +4038,12 @@ fn test_set_memory_space_attributes_preserves_requested_cache_attributes() {
 
         for source in [CacheAttributeSource::Processor, CacheAttributeSource::PageTable] {
             mock_table.borrow_mut().set_cache_attribute_source(source);
-            GCD.set_memory_space_attributes(address, 1, efi::MEMORY_WB).unwrap();
+            GCD.set_memory_space_attributes(
+                patina::PageFrameNumber::from_base_address((address) as usize).expect("page-aligned test address"),
+                1,
+                efi::MEMORY_WB,
+            )
+            .unwrap();
 
             let desc = GCD.get_memory_descriptor_for_address(address as u64, |_, _| true).unwrap();
             assert_eq!(desc.attributes & efi::CACHE_ATTRIBUTE_MASK, efi::MEMORY_WB);
@@ -3751,8 +4066,18 @@ fn test_set_paging_attributes_skips_remap_when_cache_attributes_unsupported() {
 
         // The requested cache attributes cannot be applied, so they must not be compared against the page table.
         let attributes = (MemoryAttributes::Writeback | MemoryAttributes::ExecuteProtect).bits();
-        GCD.set_paging_attributes(0x1000, NonZeroUsize::MIN, attributes).unwrap();
-        GCD.set_paging_attributes(0x1000, NonZeroUsize::MIN, attributes).unwrap();
+        GCD.set_paging_attributes(
+            patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+            NonZeroUsize::MIN,
+            attributes,
+        )
+        .unwrap();
+        GCD.set_paging_attributes(
+            patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+            NonZeroUsize::MIN,
+            attributes,
+        )
+        .unwrap();
 
         *GCD.page_table.checked_lock().expect("test page table unlocked") = None;
 
@@ -3777,7 +4102,14 @@ fn test_set_paging_attributes_map_failure() {
             (PagingError::InternalError, EfiError::InvalidParameter),
         ] {
             mock_table.borrow_mut().fail_next_map_memory_region(error);
-            assert_eq!(GCD.set_paging_attributes(0x1000, NonZeroUsize::MIN, attributes), Err(expected));
+            assert_eq!(
+                GCD.set_paging_attributes(
+                    patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+                    NonZeroUsize::MIN,
+                    attributes
+                ),
+                Err(expected)
+            );
         }
 
         *GCD.page_table.checked_lock().expect("test page table unlocked") = None;
@@ -3800,14 +4132,24 @@ fn test_set_paging_attributes_unmap_with_read_protect() {
 
         // First map the region
         let map_attributes = MemoryAttributes::Writeback.bits();
-        let result = crate::gcd::nonzero_page_count_from_size(length)
-            .and_then(|page_count| GCD.set_paging_attributes(base_address, page_count, map_attributes));
+        let result = crate::gcd::nonzero_page_count_from_size(length).and_then(|page_count| {
+            GCD.set_paging_attributes(
+                patina::PageFrameNumber::from_base_address(base_address).expect("page-aligned test address"),
+                page_count,
+                map_attributes,
+            )
+        });
         assert!(result.is_ok());
 
         // Now unmap it using ReadProtect
         let unmap_attributes = MemoryAttributes::ReadProtect.bits();
-        let result = crate::gcd::nonzero_page_count_from_size(length)
-            .and_then(|page_count| GCD.set_paging_attributes(base_address, page_count, unmap_attributes));
+        let result = crate::gcd::nonzero_page_count_from_size(length).and_then(|page_count| {
+            GCD.set_paging_attributes(
+                patina::PageFrameNumber::from_base_address(base_address).expect("page-aligned test address"),
+                page_count,
+                unmap_attributes,
+            )
+        });
         assert!(result.is_ok());
 
         // Manually drop the page table to release the reference
@@ -3848,13 +4190,23 @@ fn test_set_paging_attributes_already_mapped_same_attributes() {
         let attributes = MemoryAttributes::Writeback.bits();
 
         // Map the region first
-        let result = crate::gcd::nonzero_page_count_from_size(length)
-            .and_then(|page_count| GCD.set_paging_attributes(base_address, page_count, attributes));
+        let result = crate::gcd::nonzero_page_count_from_size(length).and_then(|page_count| {
+            GCD.set_paging_attributes(
+                patina::PageFrameNumber::from_base_address(base_address).expect("page-aligned test address"),
+                page_count,
+                attributes,
+            )
+        });
         assert!(result.is_ok());
 
         // Try to map the same region with same attributes
-        let result = crate::gcd::nonzero_page_count_from_size(length)
-            .and_then(|page_count| GCD.set_paging_attributes(base_address, page_count, attributes));
+        let result = crate::gcd::nonzero_page_count_from_size(length).and_then(|page_count| {
+            GCD.set_paging_attributes(
+                patina::PageFrameNumber::from_base_address(base_address).expect("page-aligned test address"),
+                page_count,
+                attributes,
+            )
+        });
         assert!(result.is_ok());
 
         // Manually drop the page table to release the reference
@@ -3898,8 +4250,13 @@ fn test_set_paging_attributes_multiple_regions() {
         ];
 
         for (base, len, attrs) in regions {
-            let result = crate::gcd::nonzero_page_count_from_size(len)
-                .and_then(|page_count| GCD.set_paging_attributes(base, page_count, attrs.bits()));
+            let result = crate::gcd::nonzero_page_count_from_size(len).and_then(|page_count| {
+                GCD.set_paging_attributes(
+                    patina::PageFrameNumber::from_base_address(base).expect("page-aligned test address"),
+                    page_count,
+                    attrs.bits(),
+                )
+            });
             assert!(result.is_ok());
         }
 
@@ -3941,15 +4298,23 @@ fn test_set_paging_attributes_overlapping_regions() {
 
         // Map a large region first
         let result = crate::gcd::nonzero_page_count_from_size(length).and_then(|page_count| {
-            GCD.set_paging_attributes(base_address, page_count, MemoryAttributes::Writeback.bits())
+            GCD.set_paging_attributes(
+                patina::PageFrameNumber::from_base_address(base_address).expect("page-aligned test address"),
+                page_count,
+                MemoryAttributes::Writeback.bits(),
+            )
         });
         assert!(result.is_ok());
 
         // Map a smaller overlapping region with different attributes
-        let overlapping_base = 0x1800;
+        let overlapping_base = 0x2000;
         let overlapping_length: usize = 0x1000;
         let result = crate::gcd::nonzero_page_count_from_size(overlapping_length).and_then(|page_count| {
-            GCD.set_paging_attributes(overlapping_base, page_count, MemoryAttributes::Uncached.bits())
+            GCD.set_paging_attributes(
+                patina::PageFrameNumber::from_base_address(overlapping_base).expect("page-aligned test address"),
+                page_count,
+                MemoryAttributes::Uncached.bits(),
+            )
         });
         assert!(result.is_ok());
 
@@ -3992,7 +4357,8 @@ fn test_free_memory_space_across_descriptors() {
                 .and_then(|page_count| {
                     GCD.init_memory_blocks(
                         GcdMemoryType::SystemMemory,
-                        address,
+                        patina::PageFrameNumber::from_base_address((address) as usize)
+                            .expect("page-aligned test address"),
                         page_count,
                         efi::MEMORY_WB,
                         efi::MEMORY_WB,
@@ -4005,13 +4371,15 @@ fn test_free_memory_space_across_descriptors() {
 
         // set a cache attribute for the range
         let _ = GCD.set_memory_space_attributes(
-            0x1000,
+            patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
             NonZeroUsize::new(0x5).expect("nonzero page count").get(),
             efi::MEMORY_WB,
         );
 
         GCD.allocate_memory_space(
-            AllocateType::Address(0x1000),
+            AllocateType::Address(
+                patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+            ),
             GcdMemoryType::SystemMemory,
             UEFI_PAGE_SHIFT,
             NonZeroUsize::new(0x5).expect("nonzero page count"),
@@ -4023,13 +4391,16 @@ fn test_free_memory_space_across_descriptors() {
         // w/o a page table set this will return NotReady, but that's fine for the purposes of this test,
         // the GCD is still updated
         let _ = GCD.set_memory_space_attributes(
-            0x2000,
+            patina::PageFrameNumber::from_base_address(0x2000_usize).expect("page-aligned test address"),
             NonZeroUsize::new(0x2).expect("nonzero page count").get(),
             efi::MEMORY_WB | efi::MEMORY_RO,
         );
 
         // Free memory space that spans all three descriptors
-        let result = GCD.free_memory_space(0x1000, NonZeroUsize::new(0x5).expect("nonzero page count"));
+        let result = GCD.free_memory_space(
+            patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+            NonZeroUsize::new(0x5).expect("nonzero page count"),
+        );
         assert!(result.is_ok());
     });
 }
@@ -4050,7 +4421,8 @@ fn test_set_memory_space_attributes_across_descriptors() {
                 .and_then(|page_count| {
                     GCD.init_memory_blocks(
                         GcdMemoryType::SystemMemory,
-                        address,
+                        patina::PageFrameNumber::from_base_address((address) as usize)
+                            .expect("page-aligned test address"),
                         page_count,
                         efi::MEMORY_WB,
                         efi::MEMORY_WB,
@@ -4063,7 +4435,9 @@ fn test_set_memory_space_attributes_across_descriptors() {
 
         // bifurcate the range
         GCD.allocate_memory_space(
-            AllocateType::Address(0x2000),
+            AllocateType::Address(
+                patina::PageFrameNumber::from_base_address(0x2000_usize).expect("page-aligned test address"),
+            ),
             GcdMemoryType::SystemMemory,
             UEFI_PAGE_SHIFT,
             NonZeroUsize::new(0x2).expect("nonzero page count"),
@@ -4075,7 +4449,7 @@ fn test_set_memory_space_attributes_across_descriptors() {
         // w/o a page table set this will return NotReady, but that's fine for the purposes of this test,
         // the GCD is still updated, we would fail with NotFound if the GCD update fails
         let res = GCD.set_memory_space_attributes(
-            0x1000,
+            patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
             NonZeroUsize::new(0x5).expect("nonzero page count").get(),
             efi::MEMORY_WB | efi::MEMORY_RO,
         );
@@ -4099,7 +4473,8 @@ fn test_descriptor_iterator() {
                 .and_then(|page_count| {
                     GCD.init_memory_blocks(
                         GcdMemoryType::SystemMemory,
-                        address,
+                        patina::PageFrameNumber::from_base_address((address) as usize)
+                            .expect("page-aligned test address"),
                         page_count,
                         efi::MEMORY_WB,
                         efi::MEMORY_WB,
@@ -4113,7 +4488,9 @@ fn test_descriptor_iterator() {
         }
 
         GCD.allocate_memory_space(
-            AllocateType::Address(0x1000),
+            AllocateType::Address(
+                patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+            ),
             GcdMemoryType::SystemMemory,
             UEFI_PAGE_SHIFT,
             NonZeroUsize::MIN,
@@ -4907,7 +5284,11 @@ fn test_memory_descriptor_count_for_efi_memory_map_runtime_mmio() {
 
         crate::gcd::nonzero_page_count_from_size(UEFI_PAGE_SIZE * 10)
             .and_then(|page_count| {
-                gcd.set_memory_space_attributes(0x80000000, page_count, efi::MEMORY_UC | efi::MEMORY_RUNTIME)
+                gcd.set_memory_space_attributes(
+                    patina::PageFrameNumber::from_base_address(0x80000000_usize).expect("page-aligned test address"),
+                    page_count,
+                    efi::MEMORY_UC | efi::MEMORY_RUNTIME,
+                )
             })
             .expect("Failed to set memory space attributes");
 
@@ -4935,7 +5316,11 @@ fn test_memory_descriptor_count_for_efi_memory_map_mixed_types() {
         .expect("Failed to add runtime MMIO");
         crate::gcd::nonzero_page_count_from_size(UEFI_PAGE_SIZE * 10)
             .and_then(|page_count| {
-                gcd.set_memory_space_attributes(0x80000000, page_count, efi::MEMORY_UC | efi::MEMORY_RUNTIME)
+                gcd.set_memory_space_attributes(
+                    patina::PageFrameNumber::from_base_address(0x80000000_usize).expect("page-aligned test address"),
+                    page_count,
+                    efi::MEMORY_UC | efi::MEMORY_RUNTIME,
+                )
             })
             .expect("Failed to set runtime MMIO attributes");
 
@@ -4944,7 +5329,13 @@ fn test_memory_descriptor_count_for_efi_memory_map_mixed_types() {
         unsafe { gcd.add_memory_space(GcdMemoryType::Persistent, 0x90000000, UEFI_PAGE_SIZE * 10, efi::MEMORY_WB) }
             .expect("Failed to add Persistent memory");
         crate::gcd::nonzero_page_count_from_size(UEFI_PAGE_SIZE * 10)
-            .and_then(|page_count| gcd.set_memory_space_attributes(0x90000000, page_count, efi::MEMORY_WB))
+            .and_then(|page_count| {
+                gcd.set_memory_space_attributes(
+                    patina::PageFrameNumber::from_base_address(0x90000000_usize).expect("page-aligned test address"),
+                    page_count,
+                    efi::MEMORY_WB,
+                )
+            })
             .expect("Failed to set Persistent memory attributes");
 
         // Add Reserved memory
@@ -4952,7 +5343,13 @@ fn test_memory_descriptor_count_for_efi_memory_map_mixed_types() {
         unsafe { gcd.add_memory_space(GcdMemoryType::Reserved, 0xA0000000, UEFI_PAGE_SIZE * 10, efi::MEMORY_WB) }
             .expect("Failed to add Reserved memory");
         crate::gcd::nonzero_page_count_from_size(UEFI_PAGE_SIZE * 10)
-            .and_then(|page_count| gcd.set_memory_space_attributes(0xA0000000, page_count, efi::MEMORY_WB))
+            .and_then(|page_count| {
+                gcd.set_memory_space_attributes(
+                    patina::PageFrameNumber::from_base_address(0xA0000000_usize).expect("page-aligned test address"),
+                    page_count,
+                    efi::MEMORY_WB,
+                )
+            })
             .expect("Failed to set Reserved memory attributes");
 
         let count = gcd.memory_descriptor_count_for_efi_memory_map();
@@ -5050,7 +5447,7 @@ fn test_get_existent_memory_descriptor_for_address() {
                 .and_then(|page_count| {
                     GCD.init_memory_blocks(
                         GcdMemoryType::SystemMemory,
-                        address,
+                        patina::PageFrameNumber::from_base_address(address).expect("page-aligned test address"),
                         page_count,
                         efi::MEMORY_WB,
                         efi::MEMORY_WB,
@@ -5143,7 +5540,9 @@ fn test_get_memory_descriptor_for_address_allocated_filter() {
             gcd.add_memory_space(GcdMemoryType::SystemMemory, 0x1000, 0x2000, 0).unwrap();
         }
         gcd.allocate_memory_space(
-            AllocateType::Address(0x1000),
+            AllocateType::Address(
+                patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+            ),
             GcdMemoryType::SystemMemory,
             UEFI_PAGE_SHIFT,
             NonZeroUsize::MIN,
@@ -5174,7 +5573,9 @@ fn test_get_memory_descriptor_for_address_free_filter() {
             gcd.add_memory_space(GcdMemoryType::MemoryMappedIo, 0x5000, 0x1000, 0).unwrap();
         }
         gcd.allocate_memory_space(
-            AllocateType::Address(0x1000),
+            AllocateType::Address(
+                patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+            ),
             GcdMemoryType::SystemMemory,
             UEFI_PAGE_SHIFT,
             NonZeroUsize::MIN,
@@ -5240,7 +5641,9 @@ fn test_get_memory_descriptor_for_address_mmio_and_reserved_filter() {
 
         // Allocated MMIO is not matched (this filter only returns unallocated MMIO/Reserved for a single address).
         gcd.allocate_memory_space(
-            AllocateType::Address(0x5000),
+            AllocateType::Address(
+                patina::PageFrameNumber::from_base_address(0x5000_usize).expect("page-aligned test address"),
+            ),
             GcdMemoryType::MemoryMappedIo,
             UEFI_PAGE_SHIFT,
             NonZeroUsize::MIN,
@@ -5276,7 +5679,9 @@ fn test_get_memory_descriptor_for_address_free_any_type_filter() {
 
         // Allocated regions are not matched.
         gcd.allocate_memory_space(
-            AllocateType::Address(0x5000),
+            AllocateType::Address(
+                patina::PageFrameNumber::from_base_address(0x5000_usize).expect("page-aligned test address"),
+            ),
             GcdMemoryType::MemoryMappedIo,
             UEFI_PAGE_SHIFT,
             NonZeroUsize::MIN,
@@ -5307,7 +5712,8 @@ fn init_paging_with_should_have_stack_hob() {
                 .and_then(|page_count| {
                     GCD.init_memory_blocks(
                         GcdMemoryType::SystemMemory,
-                        address,
+                        patina::PageFrameNumber::from_base_address((address) as usize)
+                            .expect("page-aligned test address"),
                         page_count,
                         efi::MEMORY_WB,
                         efi::CACHE_ATTRIBUTE_MASK | efi::MEMORY_ACCESS_MASK,
@@ -5373,7 +5779,8 @@ fn init_paging_with_should_have_non_zero_stack_base_address_length() {
                 .and_then(|page_count| {
                     GCD.init_memory_blocks(
                         GcdMemoryType::SystemMemory,
-                        address,
+                        patina::PageFrameNumber::from_base_address((address) as usize)
+                            .expect("page-aligned test address"),
                         page_count,
                         efi::MEMORY_WB,
                         efi::CACHE_ATTRIBUTE_MASK | efi::MEMORY_ACCESS_MASK,
@@ -5458,7 +5865,8 @@ fn init_paging_with_should_exist_in_gcd() {
                 .and_then(|page_count| {
                     GCD.init_memory_blocks(
                         GcdMemoryType::SystemMemory,
-                        address,
+                        patina::PageFrameNumber::from_base_address((address) as usize)
+                            .expect("page-aligned test address"),
                         page_count,
                         efi::MEMORY_WB,
                         efi::CACHE_ATTRIBUTE_MASK | efi::MEMORY_ACCESS_MASK,
@@ -5533,19 +5941,11 @@ fn test_allocate_memory_space_unaligned() {
         // SAFETY: Test-controlled addresses and sizes are used with the GCD initialized by create_gcd or get_memory.
         unsafe { gcd.add_memory_space(GcdMemoryType::SystemMemory, UEFI_PAGE_SIZE, UEFI_PAGE_SIZE * 2, 0) }.unwrap();
 
-        let res = gcd.allocate_memory_space(
-            AllocateType::Address(UEFI_PAGE_SIZE + 1),
-            GcdMemoryType::SystemMemory,
-            0,
-            NonZeroUsize::MIN,
-            1 as _,
-            None,
-        );
-        assert_eq!(res, Err(EfiError::InvalidParameter));
-
         let res = crate::gcd::nonzero_page_count_from_size(UEFI_PAGE_SIZE - 1).and_then(|page_count| {
             gcd.allocate_memory_space(
-                AllocateType::Address(UEFI_PAGE_SIZE),
+                AllocateType::Address(
+                    patina::PageFrameNumber::from_base_address(UEFI_PAGE_SIZE).expect("page-aligned test address"),
+                ),
                 GcdMemoryType::SystemMemory,
                 0,
                 page_count,

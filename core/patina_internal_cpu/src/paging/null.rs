@@ -30,7 +30,7 @@ where
 {
     fn map_memory_region(
         &mut self,
-        _address: u64,
+        _address: patina::PageFrameNumber,
         _page_count: NonZeroUsize,
         _attributes: MemoryAttributes,
     ) -> Result<(), PagingError> {
@@ -39,15 +39,19 @@ where
 
     fn map_aliased_memory_region(
         &mut self,
-        _virtual_address: u64,
-        _physical_address: u64,
+        _virtual_address: patina::PageFrameNumber,
+        _physical_address: patina::PageFrameNumber,
         _page_count: NonZeroUsize,
         _attributes: MemoryAttributes,
     ) -> Result<(), PagingError> {
         Ok(())
     }
 
-    fn unmap_memory_region(&mut self, _address: u64, _page_count: NonZeroUsize) -> Result<(), PagingError> {
+    fn unmap_memory_region(
+        &mut self,
+        _address: patina::PageFrameNumber,
+        _page_count: NonZeroUsize,
+    ) -> Result<(), PagingError> {
         Ok(())
     }
 
@@ -57,7 +61,7 @@ where
 
     fn query_memory_region(
         &self,
-        _address: u64,
+        _address: patina::PageFrameNumber,
         _page_count: NonZeroUsize,
     ) -> Result<MemoryAttributes, (PagingError, Option<MemoryAttributes>)> {
         Ok(MemoryAttributes::empty())
@@ -67,7 +71,11 @@ where
         CacheAttributeSource::PageTable
     }
 
-    fn dump_page_tables(&self, _address: u64, _page_count: NonZeroUsize) -> Result<(), PagingError> {
+    fn dump_page_tables(
+        &self,
+        _address: patina::PageFrameNumber,
+        _page_count: NonZeroUsize,
+    ) -> Result<(), PagingError> {
         Ok(())
     }
 

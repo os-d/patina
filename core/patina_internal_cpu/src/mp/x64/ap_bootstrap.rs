@@ -12,7 +12,7 @@
 
 use core::{arch::global_asm, num::NonZeroUsize};
 
-use patina::{SIZE_1MB, UEFI_PAGE_SHIFT, UEFI_PAGE_SIZE, bit, error::EfiError, uefi_pages_to_size};
+use patina::{SIZE_1MB, UEFI_PAGE_SIZE, bit, error::EfiError, uefi_pages_to_size};
 
 use super::cpu_state::{CpuControl, IA32_EFER};
 
@@ -183,11 +183,11 @@ fn prepare_with_state(page: &mut [u8], base: usize, cpu_state: CpuControl) -> Re
     Ok(())
 }
 
-pub(super) fn startup_vector(base: usize, page_count: NonZeroUsize) -> Result<u8, EfiError> {
-    if page_count.get() != PAGE_COUNT || !base.is_multiple_of(UEFI_PAGE_SIZE) {
+pub(super) fn startup_vector(base: patina::PageFrameNumber, page_count: NonZeroUsize) -> Result<u8, EfiError> {
+    if page_count.get() != PAGE_COUNT {
         return Err(EfiError::InvalidParameter);
     }
-    u8::try_from(base >> UEFI_PAGE_SHIFT).map_err(|_| EfiError::InvalidParameter)
+    u8::try_from(base.get()).map_err(|_| EfiError::InvalidParameter)
 }
 
 #[cfg_attr(coverage, coverage(off))]
@@ -262,9 +262,12 @@ mod tests {
 
         assert_eq!(prepare_with_state(&mut page.0, 1, cpu_state()), Err(EfiError::InvalidParameter));
         assert_eq!(prepare_with_state(&mut page.0, SIZE_1MB, cpu_state()), Err(EfiError::InvalidParameter));
-        assert_eq!(startup_vector(0x8_000, NonZeroUsize::MIN), Ok(8));
-        assert_eq!(startup_vector(1, NonZeroUsize::MIN), Err(EfiError::InvalidParameter));
-        assert_eq!(startup_vector(0x8_000, NonZeroUsize::new(2).unwrap()), Err(EfiError::InvalidParameter));
-        assert_eq!(startup_vector(SIZE_1MB, NonZeroUsize::MIN), Err(EfiError::InvalidParameter));
+        let base = patina::PageFrameNumber::from_base_address(0x8_000).unwrap();
+        assert_eq!(startup_vector(base, NonZeroUsize::MIN), Ok(8));
+        assert_eq!(startup_vector(base, NonZeroUsize::new(2).unwrap()), Err(EfiError::InvalidParameter));
+        assert_eq!(
+            startup_vector(patina::PageFrameNumber::from_base_address(SIZE_1MB).unwrap(), NonZeroUsize::MIN),
+            Err(EfiError::InvalidParameter)
+        );
     }
 }

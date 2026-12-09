@@ -51,7 +51,7 @@ pub(crate) trait PageAllocatorBackend: Send + Sync {
     fn allocate_pages(&self, num_pages: NonZeroUsize) -> Result<u64, PageAllocError>;
 
     /// Frees `num_pages` contiguous pages starting at `addr`.
-    fn free_pages(&self, addr: u64, num_pages: NonZeroUsize) -> Result<(), PageAllocError>;
+    fn free_pages(&self, addr: patina::PageFrameNumber, num_pages: NonZeroUsize) -> Result<(), PageAllocError>;
 
     /// Returns whether the page allocator is ready for use.
     fn is_initialized(&self) -> bool;
@@ -222,7 +222,9 @@ unsafe impl<P: PageAllocatorBackend> GlobalAlloc for PoolAllocator<P> {
             }
 
             // Read these before borrowing through `prev`.
-            let base = block.base() as u64;
+            let frame = patina::PageFrameNumber::from_base_address(block.base())
+                .expect("pool block starts at its page-aligned allocation base");
+            let base = frame.as_base_address() as u64;
             let num_pages = block.num_pages;
             let next = block.next;
 
@@ -233,7 +235,7 @@ unsafe impl<P: PageAllocatorBackend> GlobalAlloc for PoolAllocator<P> {
                 Some(mut previous) => unsafe { previous.as_mut().next = next },
             }
 
-            if let Err(error) = self.page_allocator.free_pages(base, num_pages) {
+            if let Err(error) = self.page_allocator.free_pages(frame, num_pages) {
                 log::warn!("Pool allocator: failed to free block at {base:#018x}: {error:?}");
             } else {
                 log::trace!("Pool allocator: freed block at {base:#018x} ({num_pages} pages)");
@@ -311,7 +313,8 @@ mod tests {
             Ok(ptr as u64)
         }
 
-        fn free_pages(&self, addr: u64, num_pages: NonZeroUsize) -> Result<(), PageAllocError> {
+        fn free_pages(&self, addr: patina::PageFrameNumber, num_pages: NonZeroUsize) -> Result<(), PageAllocError> {
+            let addr = addr.as_base_address() as u64;
             let num_pages = num_pages.get();
             self.released.lock().push((addr, num_pages));
             if self.free_fails.load(Ordering::Relaxed) {

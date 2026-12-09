@@ -28,8 +28,7 @@ use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
 use patina::function;
 
 use crate::{
-    GCD, config_tables,
-    gcd::{self, AllocateType as AllocationStrategy},
+    GCD, config_tables, gcd,
     memory_attributes_table::MemoryAttributesTable,
     memory_bin::MemoryBinManager,
     protocol_db::{self, INVALID_HANDLE},
@@ -55,6 +54,9 @@ use patina::{
 
 // Type alias for a UefiAllocator with a SpinLockedFixedSizeBlockAllocator
 pub type UefiAllocatorWithFsb = UefiAllocator<SpinLockedFixedSizeBlockAllocator>;
+
+/// Memory allocation strategies use validated page bases; I/O allocation remains byte-addressed.
+pub type AllocationStrategy = gcd::AllocateType<patina::PageFrameNumber>;
 
 #[macro_use]
 mod macros;
@@ -171,7 +173,7 @@ pub trait PageAllocator {
     ///
     /// ## Safety
     /// Caller must ensure the address corresponds to a valid block allocated with [`Self::allocate_pages`].
-    unsafe fn free_pages(&self, address: usize, pages: NonZeroUsize) -> Result<(), EfiError>;
+    unsafe fn free_pages(&self, address: patina::PageFrameNumber, pages: NonZeroUsize) -> Result<(), EfiError>;
 
     /// Frees a pool allocation, returning an error if allocator state is unavailable.
     /// Calls `invalidate` only after acquiring exclusive access and before releasing the allocation.
@@ -797,9 +799,11 @@ pub fn core_allocate_pages(
                 efi::ALLOCATE_MAX_ADDRESS => {
                     allocator.allocate_pages(AllocationStrategy::TopDown(Some(memory as usize)), pages, alignment)
                 }
-                efi::ALLOCATE_ADDRESS => {
-                    allocator.allocate_pages(AllocationStrategy::Address(memory as usize), pages, alignment)
-                }
+                efi::ALLOCATE_ADDRESS => allocator.allocate_pages(
+                    AllocationStrategy::Address(patina::PageFrameNumber::from_base_address(memory as usize)?),
+                    pages,
+                    alignment,
+                ),
                 _ => Err(EfiError::InvalidParameter),
             };
 
@@ -849,7 +853,15 @@ unsafe extern "efiapi" fn free_pages(memory: efi::PhysicalAddress, pages: usize)
         return efi::Status::INVALID_PARAMETER;
     };
     // SAFETY: The caller is responsible for ensuring `memory` is a valid, previously allocated address.
-    match unsafe { core_free_pages(memory, pages) } {
+    match unsafe {
+        core_free_pages(
+            match patina::PageFrameNumber::from_base_address((memory) as usize) {
+                Ok(frame) => frame,
+                Err(_) => return efi::Status::INVALID_PARAMETER,
+            },
+            pages,
+        )
+    } {
         Ok(()) => efi::Status::SUCCESS,
         Err(status) => status.into(),
     }
@@ -866,7 +878,9 @@ unsafe extern "efiapi" fn free_pages(memory: efi::PhysicalAddress, pages: usize)
 ///
 /// `memory` must be a valid physical address corresponding to a previously allocated page range.
 /// The caller must have exclusive ownership of the memory being freed.
-pub unsafe fn core_free_pages(memory: efi::PhysicalAddress, pages: NonZeroUsize) -> Result<(), EfiError> {
+pub unsafe fn core_free_pages(memory: patina::PageFrameNumber, pages: NonZeroUsize) -> Result<(), EfiError> {
+    let memory_pfn = memory;
+    let memory = memory.as_base_address() as u64;
     let size = match pages.get().checked_mul(UEFI_PAGE_SIZE) {
         Some(size) => size,
         None => return Err(EfiError::InvalidParameter),
@@ -890,7 +904,7 @@ pub unsafe fn core_free_pages(memory: efi::PhysicalAddress, pages: NonZeroUsize)
         let mut result = Err(EfiError::NotFound);
         for allocator in STATIC_ALLOCATORS.iter().map(|(allocator, _)| *allocator).chain(allocators.iter_dynamic()) {
             memory_type = allocator.memory_type();
-            match allocator.free_pages(memory as usize, pages) {
+            match allocator.free_pages(memory_pfn, pages) {
                 Ok(()) => {
                     result = Ok(());
                     break;
@@ -1232,7 +1246,9 @@ fn process_hob_allocations(hob_list: &HobList) {
                         _ => crate::gcd::nonzero_page_count_from_size(desc.memory_length as usize)
                             .and_then(|page_count| {
                                 GCD.allocate_memory_space(
-                                    AllocationStrategy::Address(desc.memory_base_address as usize),
+                                    AllocationStrategy::Address(patina::PageFrameNumber::from_base_address(
+                                        desc.memory_base_address as usize,
+                                    )?),
                                     gcd_desc.memory_type,
                                     0,
                                     page_count,
@@ -1447,7 +1463,12 @@ fn allocate_contiguous_bin_range(memory_type_info: &[EFiMemoryTypeInformation]) 
         .ok()?;
 
     // Free the block so reserve_bin_ranges can re-claim per-type ownership.
-    let _ = GCD.free_memory_space(addr, page_count);
+    let _ = GCD.free_memory_space(
+        patina::PageFrameNumber::from_base_address(addr)
+            .inspect_err(|error| log::error!("Invalid page address: {error}"))
+            .ok()?,
+        page_count,
+    );
 
     Some((addr as efi::PhysicalAddress, alloc_size as u64))
 }
@@ -1593,7 +1614,7 @@ fn reserve_bin_ranges() {
                 // expand into these pages.
                 match crate::gcd::nonzero_page_count_from_size(block_len).and_then(|page_count| {
                     GCD.allocate_memory_space(
-                        AllocationStrategy::Address(block_start as usize),
+                        AllocationStrategy::Address(patina::PageFrameNumber::from_base_address(block_start as usize)?),
                         GcdMemoryType::SystemMemory,
                         0,
                         page_count,
@@ -1603,7 +1624,10 @@ fn reserve_bin_ranges() {
                 }) {
                     Ok(_) => {
                         if let Err(err) = crate::gcd::nonzero_page_count_from_size(block_len).and_then(|page_count| {
-                            GCD.free_memory_space_preserving_ownership(block_start as usize, page_count)
+                            GCD.free_memory_space_preserving_ownership(
+                                patina::PageFrameNumber::from_base_address(block_start as usize)?,
+                                page_count,
+                            )
                         }) {
                             log::error!(
                                 target: "memory_bin",
@@ -1829,7 +1853,11 @@ mod tests {
 
             // SAFETY: page and buffer were allocated above and have not been freed.
             unsafe {
-                core_free_pages(page, NonZeroUsize::MIN).unwrap();
+                core_free_pages(
+                    patina::PageFrameNumber::from_base_address((page) as usize).expect("page-aligned test address"),
+                    NonZeroUsize::MIN,
+                )
+                .unwrap();
                 core_free_pool(core::ptr::NonNull::new(buffer).unwrap()).unwrap();
             }
             // Large pool allocations return their pages to the GCD when freed.
@@ -2261,7 +2289,12 @@ mod tests {
                 )
                 .expect("Failed to reserve system memory for the FV region");
             crate::gcd::nonzero_page_count_from_size(fv_len)
-                .and_then(|page_count| GCD.free_memory_space(fv_base, page_count))
+                .and_then(|page_count| {
+                    GCD.free_memory_space(
+                        patina::PageFrameNumber::from_base_address(fv_base).expect("page-aligned test address"),
+                        page_count,
+                    )
+                })
                 .expect("Failed to free the FV region back to the GCD");
 
             // Confirm the region is free system memory before processing the FV HOB.

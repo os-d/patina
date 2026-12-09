@@ -206,7 +206,7 @@ pub trait MmServices {
     /// Free pages.
     ///
     /// PI Spec: `EFI_MM_SYSTEM_TABLE.MmFreePages`
-    fn free_pages(&self, memory: u64, pages: NonZeroUsize) -> Result<(), efi::Status>;
+    fn free_pages(&self, memory: crate::PageFrameNumber, pages: NonZeroUsize) -> Result<(), efi::Status>;
 
     // ---- Protocol services ----------------------------------------------
 
@@ -355,7 +355,7 @@ impl MmServices for StandardMmServices {
         self.provider().allocate_pages(alloc_type, memory_type, pages)
     }
 
-    fn free_pages(&self, memory: u64, pages: NonZeroUsize) -> Result<(), efi::Status> {
+    fn free_pages(&self, memory: crate::PageFrameNumber, pages: NonZeroUsize) -> Result<(), efi::Status> {
         self.provider().free_pages(memory, pages)
     }
 

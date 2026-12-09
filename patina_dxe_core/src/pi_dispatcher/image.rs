@@ -436,7 +436,11 @@ impl PrivateImageData {
 
             if let Err(status) =
                 crate::gcd::nonzero_page_count_from_size((aligned_virtual_size) as usize).and_then(|page_count| {
-                    dxe_services::core_set_memory_space_capabilities(section_base_addr, page_count, capabilities)
+                    dxe_services::core_set_memory_space_capabilities(
+                        patina::PageFrameNumber::from_base_address((section_base_addr) as usize)?,
+                        page_count,
+                        capabilities,
+                    )
                 })
             {
                 // even if we fail to set the capabilities, we should still try to set the attributes, who knows, maybe we
@@ -452,7 +456,7 @@ impl PrivateImageData {
                 "Applying image memory protections on {section_base_addr:#X} for len {aligned_virtual_size:#X} with attributes {attributes:#X}",
             );
 
-            crate::gcd::page_count_from_size((aligned_virtual_size) as usize).and_then(|page_count| dxe_services::core_set_memory_space_attributes(section_base_addr, page_count, attributes))
+            crate::gcd::page_count_from_size((aligned_virtual_size) as usize).and_then(|page_count| dxe_services::core_set_memory_space_attributes(patina::PageFrameNumber::from_base_address((section_base_addr) as usize)?, page_count, attributes))
                 .inspect_err(|status| {
                     log::error!(
                         "Failed to set GCD attributes for image section {section_base_addr:#X} with Status {status:#X?}",
@@ -712,7 +716,11 @@ mod dispatch {
 
             attributes = MemoryProtectionPolicy::apply_image_stack_guard_policy(attributes);
 
-            if let Err(err) = dxe_services::core_set_memory_space_attributes(base_address, 1, attributes) {
+            if let Err(err) = dxe_services::core_set_memory_space_attributes(
+                patina::PageFrameNumber::from_base_address((base_address) as usize)?,
+                1,
+                attributes,
+            ) {
                 log::error!("Failed to set memory space attributes for stack guard page: {err}");
                 // unfortunately, this needs to be commented out for now, because the tests have gotten too complex
                 // and need to be refactored to handle the page table
@@ -1444,7 +1452,11 @@ impl<P: super::PlatformInfo> super::PiDispatcher<P> {
                         .map_or(DEFAULT_CACHE_ATTR, |desc| desc.attributes & efi::CACHE_ATTRIBUTE_MASK);
 
                 match crate::gcd::page_count_from_size((buffer.len() as u64) as usize).and_then(|page_count| {
-                    core_set_memory_space_attributes(buffer.as_ptr() as efi::PhysicalAddress, page_count, cache_attrs)
+                    core_set_memory_space_attributes(
+                        patina::PageFrameNumber::from_base_address((buffer.as_ptr() as efi::PhysicalAddress) as usize)?,
+                        page_count,
+                        cache_attrs,
+                    )
                 }) {
                     Ok(()) => {
                         // success, keep going
@@ -3646,7 +3658,10 @@ mod tests {
                 .allocate_pages(
                     NonZeroUsize::new(0x20).expect("nonzero page count"),
                     AllocationOptions::new().with_memory_type(data_type).with_strategy(
-                        patina::component::service::memory::PageAllocationStrategy::Address(image_end as usize),
+                        patina::component::service::memory::PageAllocationStrategy::Address(
+                            patina::PageFrameNumber::from_base_address(image_end as usize)
+                                .expect("page-aligned test address"),
+                        ),
                     ),
                 )
                 .unwrap()

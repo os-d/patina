@@ -142,7 +142,11 @@ extern "efiapi" fn set_memory_attributes(
         // loading. The expectation is that on a future boot the platform would disable this protocol.
         match crate::gcd::page_count_from_size((current_range.end - current_range.start) as usize).and_then(
             |page_count| {
-                dxe_services::core_set_memory_space_attributes(current_range.start, page_count, new_attributes)
+                dxe_services::core_set_memory_space_attributes(
+                    patina::PageFrameNumber::from_base_address((current_range.start) as usize)?,
+                    page_count,
+                    new_attributes,
+                )
             },
         ) {
             Ok(()) => {}
@@ -214,7 +218,11 @@ extern "efiapi" fn clear_memory_attributes(
         // loading. The expectation is that on a future boot the platform would disable this protocol.
         match crate::gcd::page_count_from_size((current_range.end - current_range.start) as usize).and_then(
             |page_count| {
-                dxe_services::core_set_memory_space_attributes(current_range.start, page_count, new_attributes)
+                dxe_services::core_set_memory_space_attributes(
+                    patina::PageFrameNumber::from_base_address((current_range.start) as usize)?,
+                    page_count,
+                    new_attributes,
+                )
             },
         ) {
             Ok(()) => {}
@@ -381,7 +389,7 @@ mod tests {
             unsafe {
                 GCD.init_memory_blocks(
                     patina::pi::dxe_services::GcdMemoryType::SystemMemory,
-                    address,
+                    patina::PageFrameNumber::from_base_address((address) as usize).expect("page-aligned test address"),
                     core::num::NonZeroUsize::new(0x110).expect("nonzero page count"),
                     efi::MEMORY_WB,
                     efi::CACHE_ATTRIBUTE_MASK | efi::MEMORY_ACCESS_MASK,
@@ -425,7 +433,7 @@ mod tests {
             unsafe {
                 GCD.init_memory_blocks(
                     patina::pi::dxe_services::GcdMemoryType::SystemMemory,
-                    address,
+                    patina::PageFrameNumber::from_base_address((address) as usize).expect("page-aligned test address"),
                     core::num::NonZeroUsize::new(0x110).expect("nonzero page count"),
                     efi::MEMORY_WB,
                     efi::CACHE_ATTRIBUTE_MASK | efi::MEMORY_ACCESS_MASK,
@@ -469,7 +477,7 @@ mod tests {
             unsafe {
                 GCD.init_memory_blocks(
                     patina::pi::dxe_services::GcdMemoryType::SystemMemory,
-                    address,
+                    patina::PageFrameNumber::from_base_address((address) as usize).expect("page-aligned test address"),
                     core::num::NonZeroUsize::new(0x110).expect("nonzero page count"),
                     efi::MEMORY_WB,
                     efi::CACHE_ATTRIBUTE_MASK | efi::MEMORY_ACCESS_MASK,
@@ -492,7 +500,12 @@ mod tests {
                 )
                 .unwrap();
 
-            GCD.set_memory_space_attributes(addr + 0x1000, 1, efi::MEMORY_UC | efi::MEMORY_XP).unwrap();
+            GCD.set_memory_space_attributes(
+                patina::PageFrameNumber::from_base_address(addr + 0x1000).expect("page-aligned test address"),
+                1,
+                efi::MEMORY_UC | efi::MEMORY_XP,
+            )
+            .unwrap();
 
             let mut attrs: u64 = 0;
             let status = get_memory_attributes(core::ptr::null_mut(), addr as u64, 0x3000, &raw mut attrs);
@@ -515,7 +528,7 @@ mod tests {
             unsafe {
                 GCD.init_memory_blocks(
                     patina::pi::dxe_services::GcdMemoryType::SystemMemory,
-                    address,
+                    patina::PageFrameNumber::from_base_address((address) as usize).expect("page-aligned test address"),
                     core::num::NonZeroUsize::new(0x110).expect("nonzero page count"),
                     efi::MEMORY_WB,
                     efi::CACHE_ATTRIBUTE_MASK | efi::MEMORY_ACCESS_MASK,
@@ -538,7 +551,12 @@ mod tests {
                 )
                 .unwrap();
 
-            GCD.set_memory_space_attributes(addr + 0x1000, 1, efi::MEMORY_RO).unwrap();
+            GCD.set_memory_space_attributes(
+                patina::PageFrameNumber::from_base_address(addr + 0x1000).expect("page-aligned test address"),
+                1,
+                efi::MEMORY_RO,
+            )
+            .unwrap();
 
             let mut attrs: u64 = 0;
             let status = get_memory_attributes(core::ptr::null_mut(), addr as u64, 0x3000, &raw mut attrs);
@@ -571,7 +589,7 @@ mod tests {
             unsafe {
                 GCD.init_memory_blocks(
                     patina::pi::dxe_services::GcdMemoryType::SystemMemory,
-                    address,
+                    patina::PageFrameNumber::from_base_address((address) as usize).expect("page-aligned test address"),
                     core::num::NonZeroUsize::new(0x110).expect("nonzero page count"),
                     efi::MEMORY_WB,
                     efi::CACHE_ATTRIBUTE_MASK | efi::MEMORY_ACCESS_MASK,
@@ -618,7 +636,7 @@ mod tests {
             unsafe {
                 GCD.init_memory_blocks(
                     patina::pi::dxe_services::GcdMemoryType::SystemMemory,
-                    address,
+                    patina::PageFrameNumber::from_base_address((address) as usize).expect("page-aligned test address"),
                     core::num::NonZeroUsize::new(0x110).expect("nonzero page count"),
                     efi::MEMORY_WB,
                     efi::CACHE_ATTRIBUTE_MASK | efi::MEMORY_ACCESS_MASK,
@@ -641,7 +659,11 @@ mod tests {
                 )
                 .unwrap();
 
-            GCD.set_memory_space_attributes(addr + 0x1000, 1, efi::MEMORY_UC | efi::MEMORY_XP);
+            GCD.set_memory_space_attributes(
+                patina::PageFrameNumber::from_base_address(addr + 0x1000).expect("page-aligned test address"),
+                1,
+                efi::MEMORY_UC | efi::MEMORY_XP,
+            );
 
             let mut attrs: u64 = efi::MEMORY_RO;
             let status = set_memory_attributes(core::ptr::null_mut(), addr as u64, 0x3000, attrs);
@@ -667,7 +689,7 @@ mod tests {
             unsafe {
                 GCD.init_memory_blocks(
                     patina::pi::dxe_services::GcdMemoryType::SystemMemory,
-                    address,
+                    patina::PageFrameNumber::from_base_address((address) as usize).expect("page-aligned test address"),
                     core::num::NonZeroUsize::new(0x110).expect("nonzero page count"),
                     efi::MEMORY_WB,
                     efi::CACHE_ATTRIBUTE_MASK | efi::MEMORY_ACCESS_MASK,
@@ -714,7 +736,7 @@ mod tests {
             unsafe {
                 GCD.init_memory_blocks(
                     patina::pi::dxe_services::GcdMemoryType::SystemMemory,
-                    address,
+                    patina::PageFrameNumber::from_base_address((address) as usize).expect("page-aligned test address"),
                     core::num::NonZeroUsize::new(0x110).expect("nonzero page count"),
                     efi::MEMORY_WB,
                     efi::CACHE_ATTRIBUTE_MASK | efi::MEMORY_ACCESS_MASK,
@@ -737,7 +759,11 @@ mod tests {
                 )
                 .unwrap();
 
-            GCD.set_memory_space_attributes(addr + 0x1000, 1, efi::MEMORY_XP | efi::MEMORY_WC);
+            GCD.set_memory_space_attributes(
+                patina::PageFrameNumber::from_base_address(addr + 0x1000).expect("page-aligned test address"),
+                1,
+                efi::MEMORY_XP | efi::MEMORY_WC,
+            );
 
             let mut attrs: u64 = efi::MEMORY_XP;
             let status = clear_memory_attributes(core::ptr::null_mut(), addr as u64, 0x3000, attrs);

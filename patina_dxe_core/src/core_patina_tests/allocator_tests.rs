@@ -227,7 +227,13 @@ mod isolated {
             let mut result = Ok(());
             for region in regions {
                 if crate::gcd::nonzero_page_count_from_size(region.end - region.start)
-                    .and_then(|page_count| GCD.free_memory_space(region.start, page_count))
+                    .and_then(|page_count| {
+                        GCD.free_memory_space(
+                            patina::PageFrameNumber::from_base_address(region.start)
+                                .expect("page-aligned test address"),
+                            page_count,
+                        )
+                    })
                     .is_err()
                 {
                     result = Err("Failed to release isolated allocator backing region");

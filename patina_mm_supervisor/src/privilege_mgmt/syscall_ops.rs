@@ -102,7 +102,7 @@ pub trait SyscallOps {
     fn allocate_user_pages(&self, page_count: NonZeroUsize) -> MmSupervisorResult<u64>;
 
     /// Frees `page_count` user-owned pages starting at `addr`, rejecting non-user allocations.
-    fn free_user_pages(&self, addr: u64, page_count: NonZeroUsize) -> MmSupervisorResult<()>;
+    fn free_user_pages(&self, addr: patina::PageFrameNumber, page_count: NonZeroUsize) -> MmSupervisorResult<()>;
 
     /// Returns how the page at `addr` was allocated, or `None` if it is not allocated.
     fn allocation_type(&self, addr: u64) -> Option<AllocationType>;
@@ -227,8 +227,13 @@ impl SyscallOps for FirmwareOps {
         security_state().page_allocator().allocate_pages_with_type(page_count, AllocationType::User)
     }
 
-    fn free_user_pages(&self, addr: u64, page_count: NonZeroUsize) -> MmSupervisorResult<()> {
-        security_state().page_allocator().free_pages_checked(addr, page_count, AllocationType::User)
+    fn free_user_pages(&self, addr: patina::PageFrameNumber, page_count: NonZeroUsize) -> MmSupervisorResult<()> {
+        let addr = addr.as_base_address() as u64;
+        security_state().page_allocator().free_pages_checked(
+            patina::PageFrameNumber::from_base_address((addr) as usize)?,
+            page_count,
+            AllocationType::User,
+        )
     }
 
     fn allocation_type(&self, addr: u64) -> Option<AllocationType> {
@@ -299,7 +304,13 @@ mod tests {
 
         // The page allocator refuses to serve or release memory it does not own yet.
         assert_eq!(ops.allocate_user_pages(NonZeroUsize::MIN), Err(AllocError::NotInitialized.into()));
-        assert_eq!(ops.free_user_pages(0x1000, NonZeroUsize::MIN), Err(AllocError::NotInitialized.into()));
+        assert_eq!(
+            ops.free_user_pages(
+                patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+                NonZeroUsize::MIN
+            ),
+            Err(AllocError::NotInitialized.into())
+        );
         assert_eq!(ops.allocation_type(0x1000), None);
 
         // With no page table installed, ownership of an address is unknown rather than "user".

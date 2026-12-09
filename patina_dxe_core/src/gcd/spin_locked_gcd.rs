@@ -90,7 +90,7 @@ impl From<InternalError> for EfiError {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub enum AllocateType {
+pub enum AllocateType<A = usize> {
     /// Allocate from the lowest address to the highest address or until the specify address is reached (max address).
     BottomUp(Option<usize>),
     /// Allocate from the highest address to the lowest address.
@@ -98,7 +98,7 @@ pub enum AllocateType {
     /// None => Start at top of memory.
     TopDown(Option<usize>),
     /// Allocate at this address.
-    Address(usize),
+    Address(A),
 }
 
 #[derive(Clone, Copy)]
@@ -258,11 +258,13 @@ impl GCD {
     pub(crate) unsafe fn init_memory_blocks(
         &mut self,
         memory_type: GcdMemoryType,
-        base_address: usize,
+        base_address: patina::PageFrameNumber,
         page_count: NonZeroUsize,
         attributes: u64,
         capabilities: u64,
     ) -> Result<usize, EfiError> {
+        let base_address_pfn = base_address;
+        let base_address = base_address.as_base_address();
         let len = page_count.get().checked_mul(patina::UEFI_PAGE_SIZE).ok_or(EfiError::InvalidParameter)?;
         ensure!(self.maximum_address != 0, EfiError::NotReady);
         ensure!(memory_type == GcdMemoryType::SystemMemory && len >= MEMORY_BLOCK_SLICE_SIZE, EfiError::OutOfResources);
@@ -291,7 +293,7 @@ impl GCD {
 
         // Initialize attributes on the first block to WB + XP
         match self.set_memory_space_attributes(
-            base_address,
+            base_address_pfn,
             page_count,
             GCD.memory_protection_policy
                 .apply_allocated_memory_protection_policy(attributes, GcdMemoryType::SystemMemory),
@@ -303,7 +305,7 @@ impl GCD {
         // Allocate a chunk of the block to hold the actual first GCD slice
         crate::gcd::nonzero_page_count_from_size(MEMORY_BLOCK_SLICE_SIZE).and_then(|page_count| {
             self.allocate_memory_space(
-                AllocateType::Address(base_address),
+                AllocateType::Address(base_address_pfn),
                 GcdMemoryType::SystemMemory,
                 UEFI_PAGE_SHIFT,
                 page_count,
@@ -316,7 +318,7 @@ impl GCD {
         if len > MEMORY_BLOCK_SLICE_SIZE {
             match crate::gcd::nonzero_page_count_from_size(len - MEMORY_BLOCK_SLICE_SIZE).and_then(|page_count| {
                 self.set_memory_space_attributes(
-                    base_address + MEMORY_BLOCK_SLICE_SIZE,
+                    patina::PageFrameNumber::from_base_address(base_address + MEMORY_BLOCK_SLICE_SIZE)?,
                     page_count,
                     MemoryProtectionPolicy::apply_free_memory_policy(attributes, GcdMemoryType::SystemMemory),
                 )
@@ -415,7 +417,7 @@ impl GCD {
 
     fn allocate_memory_space(
         &mut self,
-        allocate_type: AllocateType,
+        allocate_type: AllocateType<patina::PageFrameNumber>,
         memory_type: GcdMemoryType,
         alignment: usize,
         page_count: NonZeroUsize,
@@ -451,7 +453,7 @@ impl GCD {
     /// UEFI Platform Initialization Specification, Release 1.8, Section II-7.2.4.2
     fn allocate_memory_space_internal(
         gcd: &mut GCD,
-        allocate_type: AllocateType,
+        allocate_type: AllocateType<patina::PageFrameNumber>,
         memory_type: GcdMemoryType,
         alignment: usize,
         page_count: NonZeroUsize,
@@ -461,14 +463,6 @@ impl GCD {
         let len = page_count.get().checked_mul(patina::UEFI_PAGE_SIZE).ok_or(EfiError::InvalidParameter)?;
         ensure!(gcd.maximum_address != 0, EfiError::NotReady);
         ensure!(image_handle > ptr::null_mut() && memory_type != GcdMemoryType::Unaccepted, EfiError::InvalidParameter);
-
-        // Ensure we have a page aligned base (if alloc by address) and len
-        if let AllocateType::Address(base) = allocate_type
-            && base & UEFI_PAGE_MASK != 0
-        {
-            debug_assert_eq!(base & UEFI_PAGE_MASK, 0);
-            return Err(EfiError::InvalidParameter);
-        }
 
         log::trace!(target: "allocations", "[{}] Allocating memory space: {:x?}", function!(), allocate_type);
         log::trace!(target: "allocations", "[{}]   Length: {:#x}", function!(), len);
@@ -495,7 +489,7 @@ impl GCD {
                 max_address.unwrap_or(usize::MAX),
             ),
             AllocateType::Address(address) => {
-                ensure!(address.checked_add(len).is_some_and(|end| end <= gcd.maximum_address), EfiError::NotFound);
+                ensure!(address.address_at_offset(len).is_ok_and(|end| end <= gcd.maximum_address), EfiError::NotFound);
                 gcd.allocate_address(memory_type, alignment, page_count, image_handle, device_handle, address)
             }
         }
@@ -504,7 +498,7 @@ impl GCD {
     #[cfg_attr(coverage, coverage(off))]
     fn allocate_memory_space_null(
         _gcd: &mut GCD,
-        _allocate_type: AllocateType,
+        _allocate_type: AllocateType<patina::PageFrameNumber>,
         _memory_type: GcdMemoryType,
         _alignment: usize,
         _page_count: NonZeroUsize,
@@ -553,17 +547,18 @@ impl GCD {
 
     fn free_memory_space(
         &mut self,
-        base_address: usize,
+        base_address: patina::PageFrameNumber,
         page_count: NonZeroUsize,
         transition: MemoryStateTransition,
     ) -> Result<(), EfiError> {
+        let base_address_pfn = base_address;
+        let base_address = base_address.as_base_address();
         let len = page_count.get().checked_mul(patina::UEFI_PAGE_SIZE).ok_or(EfiError::InvalidParameter)?;
         if self.memory_space_locked {
-            return Self::free_memory_space_null(self, base_address, page_count, transition);
+            return Self::free_memory_space_null(self, base_address_pfn, page_count, transition);
         }
         ensure!(self.maximum_address != 0, EfiError::NotReady);
         ensure!(base_address.checked_add(len).is_some_and(|end| end <= self.maximum_address), EfiError::Unsupported);
-        ensure!((base_address & UEFI_PAGE_MASK) == 0, EfiError::InvalidParameter);
 
         log::trace!(target: "allocations", "[{}] Freeing memory space at {:#x}", function!(), base_address);
         log::trace!(target: "allocations", "[{}]   Length: {:#x}", function!(), len);
@@ -582,7 +577,7 @@ impl GCD {
     #[cfg_attr(coverage, coverage(off))]
     fn free_memory_space_null(
         _gcd: &mut GCD,
-        _base_address: usize,
+        _base_address: patina::PageFrameNumber,
         _page_count: NonZeroUsize,
         _transition: MemoryStateTransition,
     ) -> Result<(), EfiError> {
@@ -770,8 +765,9 @@ impl GCD {
         page_count: NonZeroUsize,
         image_handle: efi::Handle,
         device_handle: Option<efi::Handle>,
-        address: usize,
+        address: patina::PageFrameNumber,
     ) -> Result<usize, EfiError> {
+        let address = address.as_base_address();
         let len = page_count.get().checked_mul(patina::UEFI_PAGE_SIZE).ok_or(EfiError::InvalidParameter)?;
 
         log::trace!(target: "allocations", "[{}] Exact address GCD allocation: {:#?}", function!(), memory_type);
@@ -818,18 +814,19 @@ impl GCD {
     /// UEFI Platform Initialization Specification, Release 1.8, Section II-7.2.4.6
     pub fn set_memory_space_attributes(
         &mut self,
-        base_address: usize,
+        base_address: patina::PageFrameNumber,
         page_count: NonZeroUsize,
         attributes: u64,
     ) -> Result<(), EfiError> {
+        let base_address_pfn = base_address;
+        let base_address = base_address.as_base_address();
         let len = page_count.get().checked_mul(patina::UEFI_PAGE_SIZE).ok_or(EfiError::InvalidParameter)?;
         ensure!(self.maximum_address != 0, EfiError::NotReady);
         ensure!(base_address.checked_add(len).is_some_and(|end| end <= self.maximum_address), EfiError::Unsupported);
-        ensure!((base_address & UEFI_PAGE_MASK) == 0, EfiError::InvalidParameter);
 
         // we split allocating memory from mapping it, so this function only sets attributes (which may result
         // in mapping memory if it was previously unmapped)
-        self.set_gcd_memory_attributes(base_address, page_count, attributes)
+        self.set_gcd_memory_attributes(base_address_pfn, page_count, attributes)
     }
 
     /// This service sets attributes on the given memory space.
@@ -838,10 +835,11 @@ impl GCD {
     /// UEFI Platform Initialization Specification, Release 1.8, Section II-7.2.4.6
     fn set_gcd_memory_attributes(
         &mut self,
-        base_address: usize,
+        base_address: patina::PageFrameNumber,
         page_count: NonZeroUsize,
         attributes: u64,
     ) -> Result<(), EfiError> {
+        let base_address = base_address.as_base_address();
         let len = page_count.get().checked_mul(patina::UEFI_PAGE_SIZE).ok_or(EfiError::InvalidParameter)?;
         log::trace!(target: "allocations", "[{}] Setting memory space attributes for {:#x}", function!(), base_address);
         log::trace!(target: "allocations", "[{}]   Length: {:#x}", function!(), len);
@@ -884,14 +882,14 @@ impl GCD {
     /// UEFI Platform Initialization Specification, Release 1.8, Section II-7.2.4.6
     pub fn set_memory_space_capabilities(
         &mut self,
-        base_address: usize,
+        base_address: patina::PageFrameNumber,
         page_count: NonZeroUsize,
         capabilities: u64,
     ) -> Result<(), EfiError> {
+        let base_address = base_address.as_base_address();
         let len = page_count.get().checked_mul(patina::UEFI_PAGE_SIZE).ok_or(EfiError::InvalidParameter)?;
         ensure!(self.maximum_address != 0, EfiError::NotReady);
         ensure!(base_address.checked_add(len).is_some_and(|end| end <= self.maximum_address), EfiError::Unsupported);
-        ensure!((base_address & UEFI_PAGE_MASK) == 0, EfiError::InvalidParameter);
 
         log::trace!(target: "allocations", "[{}] Setting memory space capabilities for {:#x}", function!(), base_address);
         log::trace!(target: "allocations", "[{}]   Length: {:#x}", function!(), len);
@@ -1452,7 +1450,7 @@ impl SpinLockedGcd {
     pub(crate) unsafe fn init_memory_blocks(
         &self,
         memory_type: GcdMemoryType,
-        base_address: usize,
+        base_address: patina::PageFrameNumber,
         page_count: NonZeroUsize,
         attributes: u64,
         capabilities: u64,
@@ -1521,11 +1519,19 @@ impl SpinLockedGcd {
                     let attributes = self
                         .memory_protection_policy
                         .apply_allocated_memory_protection_policy(descriptor.attributes, GcdMemoryType::SystemMemory);
-                    if let Err(err) = crate::gcd::nonzero_page_count_from_size((size) as usize)
-                        .and_then(|page_count| memory.set_memory_space_attributes(base, page_count, attributes))
-                    {
+                    if let Err(err) = crate::gcd::nonzero_page_count_from_size((size) as usize).and_then(|page_count| {
+                        memory.set_memory_space_attributes(
+                            patina::PageFrameNumber::from_base_address((base) as usize)?,
+                            page_count,
+                            attributes,
+                        )
+                    }) {
                         crate::gcd::nonzero_page_count_from_size((size) as usize).and_then(|page_count| {
-                            memory.free_memory_space(base, page_count, MemoryStateTransition::Free)
+                            memory.free_memory_space(
+                                patina::PageFrameNumber::from_base_address((base) as usize)?,
+                                page_count,
+                                MemoryStateTransition::Free,
+                            )
                         })?;
                         return Err(err);
                     }
@@ -1533,13 +1539,21 @@ impl SpinLockedGcd {
                 };
 
                 drop(memory);
-                match crate::gcd::nonzero_page_count_from_size((size) as usize)
-                    .and_then(|page_count| self.set_paging_attributes(base, page_count, attributes))
-                {
+                match crate::gcd::nonzero_page_count_from_size((size) as usize).and_then(|page_count| {
+                    self.set_paging_attributes(
+                        patina::PageFrameNumber::from_base_address(base)?,
+                        page_count,
+                        attributes,
+                    )
+                }) {
                     Ok(()) | Err(EfiError::NotReady) => {}
                     Err(err) => {
                         crate::gcd::nonzero_page_count_from_size((size) as usize).and_then(|page_count| {
-                            self.free_memory_space_without_growth(base, page_count, MemoryStateTransition::Free)
+                            self.free_memory_space_without_growth(
+                                patina::PageFrameNumber::from_base_address(base)?,
+                                page_count,
+                                MemoryStateTransition::Free,
+                            )
                         })?;
                         return Err(err);
                     }
@@ -1665,8 +1679,12 @@ impl SpinLockedGcd {
             if let Some(page_table) = &mut *self.page_table.checked_lock()? {
                 match super::nonzero_page_count_from_size(len)
                     .map_err(|_| patina_internal_cpu::paging::PagingError::InvalidParameter)
-                    .and_then(|page_count| page_table.unmap_memory_region(base_address as u64, page_count))
-                {
+                    .and_then(|page_count| {
+                        page_table.unmap_memory_region(
+                            patina::PageFrameNumber::from_base_address((base_address as u64) as usize)?,
+                            page_count,
+                        )
+                    }) {
                     Ok(()) => {}
                     Err(status) => {
                         log::error!(
@@ -1690,7 +1708,7 @@ impl SpinLockedGcd {
     /// UEFI Platform Initialization Specification, Release 1.8, Section II-7.2.4.2
     pub fn allocate_memory_space(
         &self,
-        allocate_type: AllocateType,
+        allocate_type: AllocateType<patina::PageFrameNumber>,
         memory_type: GcdMemoryType,
         alignment: usize,
         page_count: NonZeroUsize,
@@ -1726,7 +1744,11 @@ impl SpinLockedGcd {
                 // be caught and fixed.
                 attributes =
                     self.memory_protection_policy.apply_allocated_memory_protection_policy(attributes, memory_type);
-                match self.set_memory_space_attributes(*base_address, page_count.get(), attributes) {
+                match self.set_memory_space_attributes(
+                    patina::PageFrameNumber::from_base_address(*base_address)?,
+                    page_count.get(),
+                    attributes,
+                ) {
                     Ok(()) => (),
                     Err(EfiError::NotReady) => {
                         // this is expected if paging is not initialized yet. The GCD will still be updated, but
@@ -1762,7 +1784,7 @@ impl SpinLockedGcd {
     // Internal worker for freeing memory space with different transition types
     fn free_memory_space_internal(
         &self,
-        base_address: usize,
+        base_address: patina::PageFrameNumber,
         page_count: NonZeroUsize,
         transition: MemoryStateTransition,
     ) -> Result<(), EfiError> {
@@ -1772,10 +1794,12 @@ impl SpinLockedGcd {
 
     fn free_memory_space_without_growth(
         &self,
-        base_address: usize,
+        base_address: patina::PageFrameNumber,
         page_count: NonZeroUsize,
         transition: MemoryStateTransition,
     ) -> Result<(), EfiError> {
+        let base_address_pfn = base_address;
+        let base_address = base_address.as_base_address();
         let len = page_count.get().checked_mul(patina::UEFI_PAGE_SIZE).ok_or(EfiError::InvalidParameter)?;
         // check if this block is actually allocated by us and bail out if not, since we need to set the attributes
         // to coalesce the memory blocks before attempting to free them
@@ -1796,7 +1820,7 @@ impl SpinLockedGcd {
             let result = crate::gcd::nonzero_page_count_from_size((current_range.end - current_range.start) as usize)
                 .and_then(|page_count| {
                     self.set_memory_space_attributes_worker(
-                        current_range.start as usize,
+                        patina::PageFrameNumber::from_base_address(current_range.start as usize)?,
                         page_count,
                         MemoryProtectionPolicy::apply_free_memory_policy(desc.attributes, desc.memory_type),
                         desc.attributes,
@@ -1823,7 +1847,7 @@ impl SpinLockedGcd {
             .memory
             .checked_lock()
             .map_err(|_| EfiError::Aborted)
-            .and_then(|mut lock| lock.free_memory_space(base_address, page_count, transition))
+            .and_then(|mut lock| lock.free_memory_space(base_address_pfn, page_count, transition))
         {
             Ok(()) => {
                 if let Some(callback) = self.memory_change_callback {
@@ -1843,7 +1867,11 @@ impl SpinLockedGcd {
     /// # Documentation
     /// UEFI Platform Initialization Specification, Release 1.8, Section II-7.2.4.3
     #[cfg_attr(coverage, coverage(off))]
-    pub fn free_memory_space(&self, base_address: usize, page_count: NonZeroUsize) -> Result<(), EfiError> {
+    pub fn free_memory_space(
+        &self,
+        base_address: patina::PageFrameNumber,
+        page_count: NonZeroUsize,
+    ) -> Result<(), EfiError> {
         self.free_memory_space_internal(base_address, page_count, MemoryStateTransition::Free)
     }
 
@@ -1859,7 +1887,7 @@ impl SpinLockedGcd {
     #[cfg_attr(coverage, coverage(off))]
     pub fn free_memory_space_preserving_ownership(
         &self,
-        base_address: usize,
+        base_address: patina::PageFrameNumber,
         page_count: NonZeroUsize,
     ) -> Result<(), EfiError> {
         self.free_memory_space_internal(base_address, page_count, MemoryStateTransition::FreePreservingOwnership)
@@ -1870,11 +1898,13 @@ impl SpinLockedGcd {
     // it will fail gracefully when splitting memory blocks.
     fn set_memory_space_attributes_worker(
         &self,
-        base_address: usize,
+        base_address: patina::PageFrameNumber,
         page_count: NonZeroUsize,
         attributes: u64,
         original_attributes: u64,
     ) -> Result<(), EfiError> {
+        let base_address_pfn = base_address;
+        let base_address = base_address.as_base_address();
         let len = page_count.get().checked_mul(patina::UEFI_PAGE_SIZE).ok_or(EfiError::InvalidParameter)?;
         // this API allows for setting attributes across multiple descriptors in the GCD (assuming the capabilities
         // allow it). The lower level set_memory_space_attributes will only operate on a single entry in the GCD/page
@@ -1883,7 +1913,7 @@ impl SpinLockedGcd {
         // attributes per entry to ensure that we keep the GCD and page table in sync
         let attributes = MemoryProtectionPolicy::apply_nx_to_uc_policy(attributes);
 
-        match self.memory.checked_lock()?.set_memory_space_attributes(base_address, page_count, attributes) {
+        match self.memory.checked_lock()?.set_memory_space_attributes(base_address_pfn, page_count, attributes) {
             Ok(()) => {}
             Err(e) => {
                 log::error!(
@@ -1899,7 +1929,7 @@ impl SpinLockedGcd {
         // the page table and only the virtual attribute(s) are applied to the GCD, such as EFI_RUNTIME. In order
         // to maintain compatibility with existing drivers, we preserve this poor paradigm.
         if attributes & (efi::CACHE_ATTRIBUTE_MASK | efi::MEMORY_ACCESS_MASK) != 0 {
-            match self.set_paging_attributes(base_address, page_count, attributes) {
+            match self.set_paging_attributes(base_address_pfn, page_count, attributes) {
                 Ok(()) => {}
                 Err(EfiError::NotReady) => {
                     // before the page table is installed, we expect to get a return of NotReady. This means the GCD
@@ -1921,7 +1951,7 @@ impl SpinLockedGcd {
                     // to return an error to the caller, so we might as well stop here.
                     if let Err(rollback_err) =
                         self.memory.checked_lock().map_err(patina::error::EfiError::from).and_then(|mut lock| {
-                            lock.set_memory_space_attributes(base_address, page_count, original_attributes)
+                            lock.set_memory_space_attributes(base_address_pfn, page_count, original_attributes)
                         })
                     {
                         // well, we did our best. The GCD and page table are now out of sync, which is a critical error.
@@ -1945,10 +1975,11 @@ impl SpinLockedGcd {
     /// Zero pages are permitted for an empty range.
     pub fn set_memory_space_attributes(
         &self,
-        base_address: usize,
+        base_address: patina::PageFrameNumber,
         page_count: usize,
         attributes: u64,
     ) -> Result<(), EfiError> {
+        let base_address = base_address.as_base_address();
         let len = page_count.checked_mul(patina::UEFI_PAGE_SIZE).ok_or(EfiError::InvalidParameter)?;
         self.ensure_memory_descriptor_capacity()?;
         let mut res = Ok(());
@@ -1961,7 +1992,7 @@ impl SpinLockedGcd {
             match crate::gcd::nonzero_page_count_from_size((current_range.end - current_range.start) as usize).and_then(
                 |page_count| {
                     self.set_memory_space_attributes_worker(
-                        current_range.start as usize,
+                        patina::PageFrameNumber::from_base_address(current_range.start as usize)?,
                         page_count,
                         attributes,
                         desc.attributes,
@@ -2003,7 +2034,7 @@ impl SpinLockedGcd {
     /// UEFI Platform Initialization Specification, Release 1.8, Section II-7.2.4.6
     pub fn set_memory_space_capabilities(
         &self,
-        base_address: usize,
+        base_address: patina::PageFrameNumber,
         page_count: NonZeroUsize,
         capabilities: u64,
     ) -> Result<(), EfiError> {

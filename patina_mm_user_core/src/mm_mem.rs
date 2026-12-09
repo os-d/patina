@@ -121,7 +121,8 @@ impl PageAllocatorBackend for SyscallPageAllocator {
         Ok(addr)
     }
 
-    fn free_pages(&self, addr: u64, num_pages: NonZeroUsize) -> Result<(), PageAllocError> {
+    fn free_pages(&self, addr: patina::PageFrameNumber, num_pages: NonZeroUsize) -> Result<(), PageAllocError> {
+        let addr = addr.as_base_address() as u64;
         if !self.initialized.load(Ordering::Acquire) {
             log::error!(
                 "SyscallPageAllocator: FreePage(0x{addr:016x}, {num_pages} pages) before the syscall interface is ready"
@@ -282,7 +283,13 @@ mod tests {
         let calls = record_calls(0);
         let allocator = SyscallPageAllocator::new();
 
-        assert_eq!(allocator.free_pages(0x4000, NonZeroUsize::MIN), Err(PageAllocError::NotInitialized));
+        assert_eq!(
+            allocator.free_pages(
+                patina::PageFrameNumber::from_base_address(0x4000_usize).expect("page-aligned test address"),
+                NonZeroUsize::MIN
+            ),
+            Err(PageAllocError::NotInitialized)
+        );
         assert!(calls.borrow().is_empty(), "a pre-init free must not reach the supervisor");
     }
 
@@ -291,7 +298,13 @@ mod tests {
         let calls = record_calls(0);
         let allocator = ready_allocator();
 
-        assert_eq!(allocator.free_pages(0x4000, NonZeroUsize::new(2).unwrap()), Ok(()));
+        assert_eq!(
+            allocator.free_pages(
+                patina::PageFrameNumber::from_base_address(0x4000_usize).expect("page-aligned test address"),
+                NonZeroUsize::new(2).unwrap()
+            ),
+            Ok(())
+        );
         assert_eq!(*calls.borrow(), vec![[SyscallIndex::FreePage.as_u64(), 0x4000, 2, 0]]);
     }
 
@@ -301,7 +314,13 @@ mod tests {
         record_calls(not_found);
         let allocator = ready_allocator();
 
-        assert_eq!(allocator.free_pages(0x4000, NonZeroUsize::MIN), Err(PageAllocError::SyscallFailed(not_found)));
+        assert_eq!(
+            allocator.free_pages(
+                patina::PageFrameNumber::from_base_address(0x4000_usize).expect("page-aligned test address"),
+                NonZeroUsize::MIN
+            ),
+            Err(PageAllocError::SyscallFailed(not_found))
+        );
     }
 
     #[test]

@@ -769,8 +769,13 @@ pub(crate) mod test_support {
             let allocator = Box::leak(Box::new(crate::memory::PagingPoolAllocator::new()));
             // SAFETY: `pool` is a page-aligned allocation of `POOL_PAGES` pages that only this
             // allocator uses, and it lives as long as the returned table.
-            unsafe { allocator.init(pool.base(), NonZeroUsize::new(Self::POOL_PAGES).unwrap()) }
-                .expect("the paging pool is usable");
+            unsafe {
+                allocator.init(
+                    patina::PageFrameNumber::from_base_address(pool.base() as usize).unwrap(),
+                    NonZeroUsize::new(Self::POOL_PAGES).unwrap(),
+                )
+            }
+            .expect("the paging pool is usable");
             let page_table = patina_paging::x64::X64PageTable::new(
                 crate::memory::SharedPagingAllocator::new(allocator),
                 patina_paging::PagingType::Paging4Level,

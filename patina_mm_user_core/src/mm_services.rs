@@ -233,6 +233,10 @@ extern "efiapi" fn mm_allocate_pages_impl(
 }
 
 extern "efiapi" fn mm_free_pages_impl(memory: efi::PhysicalAddress, pages: usize) -> efi::Status {
+    let memory = match patina::PageFrameNumber::from_base_address(memory as usize) {
+        Ok(frame) => frame,
+        Err(_) => return report("MmFreePages", efi::Status::INVALID_PARAMETER),
+    };
     let Some(pages) = NonZeroUsize::new(pages) else {
         return report("MmFreePages", efi::Status::INVALID_PARAMETER);
     };
@@ -634,13 +638,15 @@ impl MmServices for MmUserCore {
     }
 
     /// Free pages.
-    fn free_pages(&self, memory: u64, pages: NonZeroUsize) -> Result<(), efi::Status> {
+    fn free_pages(&self, memory: patina::PageFrameNumber, pages: NonZeroUsize) -> Result<(), efi::Status> {
+        let memory_pfn = memory;
+        let memory = memory.as_base_address() as u64;
         if memory == 0 {
             log::error!("MmFreePages: rejected address 0x{memory:016x} with {pages} page(s)");
             return Err(efi::Status::INVALID_PARAMETER);
         }
         // The syscall allocator logs why the request failed.
-        crate::mm_mem::SYSCALL_PAGE_ALLOCATOR.free_pages(memory, pages).map_err(free_pages_status)
+        crate::mm_mem::SYSCALL_PAGE_ALLOCATOR.free_pages(memory_pfn, pages).map_err(free_pages_status)
     }
 
     /// Install a protocol interface on a handle.

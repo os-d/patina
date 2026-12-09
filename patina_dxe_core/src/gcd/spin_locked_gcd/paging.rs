@@ -34,7 +34,7 @@ impl<'a> PagingAllocator<'a> {
         Self { page_pool: Vec::with_capacity(PAGE_POOL_CAPACITY), gcd }
     }
 
-    fn allocate_root_page(&self, allocate_type: AllocateType) -> Result<u64, EfiError> {
+    fn allocate_root_page(&self, allocate_type: AllocateType<patina::PageFrameNumber>) -> Result<u64, EfiError> {
         let attributes =
             self.gcd.memory_protection_policy.apply_allocated_memory_protection_policy(0, GcdMemoryType::SystemMemory);
         let mut gcd = self.gcd.memory.checked_lock()?;
@@ -46,7 +46,11 @@ impl<'a> PagingAllocator<'a> {
             protocol_db::EFI_BOOT_SERVICES_DATA_ALLOCATOR_HANDLE,
             None,
         )?;
-        gcd.set_memory_space_attributes(root_page, core::num::NonZeroUsize::MIN, attributes)?;
+        gcd.set_memory_space_attributes(
+            patina::PageFrameNumber::from_base_address(root_page)?,
+            core::num::NonZeroUsize::MIN,
+            attributes,
+        )?;
         Ok(root_page as u64)
     }
 }
@@ -127,10 +131,12 @@ pub(crate) struct AliasedMapping {
 impl SpinLockedGcd {
     pub(super) fn set_paging_attributes(
         &self,
-        base_address: usize,
+        base_address: patina::PageFrameNumber,
         page_count: NonZeroUsize,
         attributes: u64,
     ) -> Result<(), EfiError> {
+        let base_address_pfn = base_address;
+        let base_address = base_address.as_base_address();
         let len = page_count.get().checked_mul(patina::UEFI_PAGE_SIZE).ok_or(EfiError::InvalidParameter)?;
         if let Some(page_table) = &mut *self.page_table.checked_lock()? {
             // only apply page table attributes to the page table, not our virtual GCD attributes
@@ -155,7 +161,7 @@ impl SpinLockedGcd {
             // the region. It is valid for the region to already be unmapped or partially unmapped in this case. E.g.
             // we might be freeing an entire image but the stack guard page is already unmapped.
             if paging_attrs & MemoryAttributes::ReadProtect == MemoryAttributes::ReadProtect {
-                match page_table.unmap_memory_region(base_address as u64, page_count) {
+                match page_table.unmap_memory_region(base_address_pfn, page_count) {
                     Ok(()) => {
                         log::trace!(
                             target: "paging",
@@ -175,7 +181,7 @@ impl SpinLockedGcd {
 
             // we assume that the page table and GCD are in sync. If not, we will debug_assert and return an error here
             // as this indicates a critical error
-            let region_attributes = match page_table.query_memory_region(base_address as u64, page_count) {
+            let region_attributes = match page_table.query_memory_region(base_address_pfn, page_count) {
                 Ok(attrs) => Some(attrs),
                 Err((PagingError::NoMapping, cache_attributes)) => {
                     // it is not an error if the range is fully not mapped, we just need to map it, unless we are
@@ -210,7 +216,7 @@ impl SpinLockedGcd {
                 return Ok(());
             }
 
-            match page_table.map_memory_region(base_address as u64, page_count, paging_attrs) {
+            match page_table.map_memory_region(base_address_pfn, page_count, paging_attrs) {
                 Ok(()) => {
                     let new_cache_attributes = paging_attrs & MemoryAttributes::CacheAttributesMask;
                     let old_cache_attributes =
@@ -269,11 +275,15 @@ impl SpinLockedGcd {
 
     pub(crate) fn map_aliased_memory_region(
         &self,
-        virtual_address: u64,
-        physical_address: u64,
+        virtual_address: patina::PageFrameNumber,
+        physical_address: patina::PageFrameNumber,
         page_count: NonZeroUsize,
         attributes: u64,
     ) -> Result<(), EfiError> {
+        let virtual_address_pfn = virtual_address;
+        let virtual_address = virtual_address.as_base_address() as u64;
+        let physical_address_pfn = physical_address;
+        let physical_address = physical_address.as_base_address() as u64;
         let len = page_count.get().checked_mul(patina::UEFI_PAGE_SIZE).ok_or(EfiError::InvalidParameter)? as u64;
         let paging_attrs = MemoryAttributes::from_bits_truncate(attributes)
             & (MemoryAttributes::AccessAttributesMask | MemoryAttributes::CacheAttributesMask);
@@ -288,12 +298,12 @@ impl SpinLockedGcd {
                     let page_table = page_table_guard.as_mut().ok_or(EfiError::NotReady)?;
 
                     page_table
-                        .map_aliased_memory_region(virtual_address, physical_address, page_count, paging_attrs)
+                        .map_aliased_memory_region(virtual_address_pfn, physical_address_pfn, page_count, paging_attrs)
                         .map_err(|err| match err {
-                        PagingError::OutOfResources => EfiError::OutOfResources,
-                        PagingError::NoMapping => EfiError::NoMapping,
-                        _ => EfiError::InvalidParameter,
-                    })?;
+                            PagingError::OutOfResources => EfiError::OutOfResources,
+                            PagingError::NoMapping => EfiError::NoMapping,
+                            _ => EfiError::InvalidParameter,
+                        })?;
 
                     aliased_mappings.push(AliasedMapping {
                         virtual_address,
@@ -330,9 +340,11 @@ impl SpinLockedGcd {
 
     pub(crate) fn unmap_aliased_memory_region(
         &self,
-        virtual_address: u64,
+        virtual_address: patina::PageFrameNumber,
         page_count: NonZeroUsize,
     ) -> Result<(), EfiError> {
+        let virtual_address_pfn = virtual_address;
+        let virtual_address = virtual_address.as_base_address() as u64;
         let len = page_count.get().checked_mul(patina::UEFI_PAGE_SIZE).ok_or(EfiError::InvalidParameter)? as u64;
         let mut aliased_mappings_guard = self.aliased_mappings.checked_lock()?;
         if !aliased_mappings_guard
@@ -344,7 +356,7 @@ impl SpinLockedGcd {
 
         let mut page_table_guard = self.page_table.checked_lock()?;
         let page_table = page_table_guard.as_mut().ok_or(EfiError::NotReady)?;
-        page_table.unmap_memory_region(virtual_address, page_count).map_err(|err| match err {
+        page_table.unmap_memory_region(virtual_address_pfn, page_count).map_err(|err| match err {
             PagingError::OutOfResources => EfiError::OutOfResources,
             PagingError::NoMapping => EfiError::NoMapping,
             _ => EfiError::InvalidParameter,
@@ -417,7 +429,7 @@ impl SpinLockedGcd {
 
             if let Err(err) = crate::gcd::page_count_from_size(desc.length as usize).and_then(|page_count| {
                 self.set_memory_space_attributes(
-                    desc.base_address as usize,
+                    patina::PageFrameNumber::from_base_address(desc.base_address as usize)?,
                     page_count,
                     GCD.memory_protection_policy
                         .apply_allocated_memory_protection_policy(desc.attributes, desc.memory_type),
@@ -466,7 +478,9 @@ impl SpinLockedGcd {
         crate::gcd::page_count_from_size(dxe_core_hob.alloc_descriptor.memory_length as usize)
             .and_then(|page_count| {
                 self.set_memory_space_attributes(
-                    dxe_core_hob.alloc_descriptor.memory_base_address as usize,
+                    patina::PageFrameNumber::from_base_address(
+                        dxe_core_hob.alloc_descriptor.memory_base_address as usize,
+                    )?,
                     page_count,
                     GCD.memory_protection_policy
                         .apply_allocated_memory_protection_policy(dxe_core_desc.attributes, dxe_core_desc.memory_type),
@@ -506,7 +520,11 @@ impl SpinLockedGcd {
 
             crate::gcd::page_count_from_size((aligned_virtual_size as usize) as usize)
                 .and_then(|page_count| {
-                    self.set_memory_space_attributes(section_base_address as usize, page_count, attributes)
+                    self.set_memory_space_attributes(
+                        patina::PageFrameNumber::from_base_address(section_base_address as usize)?,
+                        page_count,
+                        attributes,
+                    )
                 })
                 .unwrap_or_else(|_| {
                     panic!(
@@ -537,9 +555,13 @@ impl SpinLockedGcd {
                 new_attributes
             );
 
-            if let Err(err) = crate::gcd::page_count_from_size(len)
-                .and_then(|page_count| self.set_memory_space_attributes(base_address, page_count, new_attributes))
-            {
+            if let Err(err) = crate::gcd::page_count_from_size(len).and_then(|page_count| {
+                self.set_memory_space_attributes(
+                    patina::PageFrameNumber::from_base_address(base_address)?,
+                    page_count,
+                    new_attributes,
+                )
+            }) {
                 // if we fail to set these attributes we may or may not be able to continue to boot. It depends on
                 // if a driver attempts to touch this MMIO region
                 log::error!(
@@ -585,7 +607,11 @@ impl SpinLockedGcd {
                     .memory_protection_policy
                     .apply_allocated_memory_protection_policy(gcd_desc.attributes, gcd_desc.memory_type);
                 match crate::gcd::page_count_from_size(stack_length as usize).and_then(|page_count| {
-                    self.set_memory_space_attributes(stack_address as usize, page_count, attributes)
+                    self.set_memory_space_attributes(
+                        patina::PageFrameNumber::from_base_address(stack_address as usize)?,
+                        page_count,
+                        attributes,
+                    )
                 }) {
                     Ok(()) | Err(EfiError::NotReady) => (),
                     Err(e) => {
@@ -596,11 +622,15 @@ impl SpinLockedGcd {
                     }
                 }
                 // Set Guard page to read protect. We keep the NX and cache attributes from above
-                match self.set_memory_space_attributes(
-                    stack_address as usize,
-                    1,
-                    MemoryProtectionPolicy::apply_image_stack_guard_policy(attributes),
-                ) {
+                match patina::PageFrameNumber::from_base_address(stack_address as usize)
+                    .map_err(EfiError::from)
+                    .and_then(|frame| {
+                        self.set_memory_space_attributes(
+                            frame,
+                            1,
+                            MemoryProtectionPolicy::apply_image_stack_guard_policy(attributes),
+                        )
+                    }) {
                     Ok(()) | Err(EfiError::NotReady) => (),
                     Err(e) => {
                         log::error!(
@@ -624,7 +654,7 @@ impl SpinLockedGcd {
         if let Ok(descriptor) =
             self.get_memory_descriptor_for_address(0, |d, _| d.memory_type != GcdMemoryType::NonExistent)
             && let Err(err) = self.set_memory_space_attributes(
-                0,
+                patina::PageFrameNumber::new(0).expect("frame zero is representable"),
                 1,
                 MemoryProtectionPolicy::apply_null_page_policy(descriptor.attributes),
             )

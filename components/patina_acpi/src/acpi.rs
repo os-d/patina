@@ -668,7 +668,8 @@ impl StandardAcpiProvider {
                         .get()
                         .ok_or(AcpiError::ProviderNotInitialized)?
                         .free_pages(
-                            physical_addr as usize,
+                            patina::PageFrameNumber::from_base_address(physical_addr as usize)
+                                .map_err(|_| AcpiError::FreeFailed)?,
                             NonZeroUsize::new(uefi_size_to_pages!(mem::size_of::<AcpiFacs>()))
                                 .expect("FACS is nonempty"),
                         )

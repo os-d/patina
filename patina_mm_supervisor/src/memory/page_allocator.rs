@@ -465,14 +465,14 @@ impl PageAllocator {
     }
 
     /// Frees previously allocated pages: zeros them, unmaps them, then returns them to the pool.
-    pub fn free_pages(&self, addr: u64, num_pages: NonZeroUsize) -> MmSupervisorResult<()> {
+    pub fn free_pages(&self, addr: patina::PageFrameNumber, num_pages: NonZeroUsize) -> MmSupervisorResult<()> {
         self.release_pages(addr, num_pages, None)
     }
 
     /// As [`free_pages`](Self::free_pages), but the pages must have `expected_type`.
     pub fn free_pages_checked(
         &self,
-        addr: u64,
+        addr: patina::PageFrameNumber,
         num_pages: NonZeroUsize,
         expected_type: AllocationType,
     ) -> MmSupervisorResult<()> {
@@ -487,7 +487,7 @@ impl PageAllocator {
     /// the state lock.
     fn release_pages(
         &self,
-        addr: u64,
+        addr: patina::PageFrameNumber,
         num_pages: NonZeroUsize,
         expected_type: Option<AllocationType>,
     ) -> MmSupervisorResult<()> {
@@ -500,19 +500,15 @@ impl PageAllocator {
     /// page table transition.
     fn release_pages_with(
         &self,
-        addr: u64,
+        addr: patina::PageFrameNumber,
         num_pages: NonZeroUsize,
         expected_type: Option<AllocationType>,
         restrict: impl FnOnce(u64, NonZeroUsize) -> MmSupervisorResult<()>,
     ) -> MmSupervisorResult<()> {
+        let addr = addr.as_base_address() as u64;
         if !self.is_initialized() {
             log::error!("Free of 0x{addr:016x} ({num_pages} pages) rejected: allocator is not initialized");
             return Err(AllocError::NotInitialized.into());
-        }
-
-        if !addr.is_multiple_of(UEFI_PAGE_SIZE as u64) {
-            log::error!("Free of 0x{addr:016x} ({num_pages} pages) rejected: address is not page aligned");
-            return Err(AllocError::InvalidAlignment.into());
         }
 
         let mut state = self.lock_state();
@@ -664,7 +660,11 @@ mod tests {
         assert_eq!(allocator.allocated_page_count(AllocationType::Supervisor), 0);
         assert_eq!(allocator.allocate_pages(NonZeroUsize::MIN), Err(AllocError::NotInitialized.into()));
         assert_eq!(
-            allocator.free_pages(UEFI_PAGE_SIZE as u64, NonZeroUsize::new(1).unwrap()),
+            allocator.free_pages(
+                patina::PageFrameNumber::from_base_address((UEFI_PAGE_SIZE as u64) as usize)
+                    .expect("page-aligned test address"),
+                NonZeroUsize::new(1).unwrap()
+            ),
             Err(AllocError::NotInitialized.into())
         );
         assert_eq!(allocator.get_allocation_type(UEFI_PAGE_SIZE as u64), None);
@@ -693,11 +693,11 @@ mod tests {
         assert_eq!(fixture.allocator.allocated_page_count(AllocationType::User), 0);
         assert_eq!(fixture.allocator.get_allocation_type(fixture.base), Some(AllocationType::Supervisor));
         assert_eq!(
-            fixture.allocator.free_pages(fixture.base + 1, NonZeroUsize::MIN),
-            Err(AllocError::InvalidAlignment.into())
-        );
-        assert_eq!(
-            fixture.allocator.free_pages(fixture.base + TEST_REGION_BYTES as u64, NonZeroUsize::new(1).unwrap()),
+            fixture.allocator.free_pages(
+                patina::PageFrameNumber::from_base_address((fixture.base + TEST_REGION_BYTES as u64) as usize)
+                    .expect("page-aligned test address"),
+                NonZeroUsize::new(1).unwrap()
+            ),
             Err(AllocError::InvalidAddress.into())
         );
     }
@@ -773,16 +773,33 @@ mod tests {
         );
 
         assert_eq!(
-            fixture.allocator.free_pages_checked(user, NonZeroUsize::new(3).unwrap(), AllocationType::Supervisor),
+            fixture.allocator.free_pages_checked(
+                patina::PageFrameNumber::from_base_address((user) as usize).expect("page-aligned test address"),
+                NonZeroUsize::new(3).unwrap(),
+                AllocationType::Supervisor
+            ),
             Err(AllocError::TypeMismatch.into())
         );
         assert_eq!(
-            fixture.allocator.free_pages_checked(user, NonZeroUsize::new(3).unwrap(), AllocationType::User),
+            fixture.allocator.free_pages_checked(
+                patina::PageFrameNumber::from_base_address((user) as usize).expect("page-aligned test address"),
+                NonZeroUsize::new(3).unwrap(),
+                AllocationType::User
+            ),
             Ok(())
         );
-        assert_eq!(fixture.allocator.free_pages(supervisor, NonZeroUsize::new(2).unwrap()), Ok(()));
         assert_eq!(
-            fixture.allocator.free_pages(supervisor, NonZeroUsize::new(2).unwrap()),
+            fixture.allocator.free_pages(
+                patina::PageFrameNumber::from_base_address((supervisor) as usize).expect("page-aligned test address"),
+                NonZeroUsize::new(2).unwrap()
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            fixture.allocator.free_pages(
+                patina::PageFrameNumber::from_base_address((supervisor) as usize).expect("page-aligned test address"),
+                NonZeroUsize::new(2).unwrap()
+            ),
             Err(AllocError::NotAllocated.into())
         );
         assert_eq!(fixture.allocator.free_page_count(), TEST_REGION_PAGES - 1);
@@ -815,7 +832,13 @@ mod tests {
         let secret = unsafe { core::slice::from_raw_parts_mut(supervisor as *mut u8, secret_len) };
         secret.fill(0x5A);
 
-        assert_eq!(fixture.allocator.free_pages(supervisor, NonZeroUsize::new(2).unwrap()), Ok(()));
+        assert_eq!(
+            fixture.allocator.free_pages(
+                patina::PageFrameNumber::from_base_address((supervisor) as usize).expect("page-aligned test address"),
+                NonZeroUsize::new(2).unwrap()
+            ),
+            Ok(())
+        );
 
         // Nothing may survive the free, so the next allocation cannot observe it.
         let user = fixture
@@ -837,7 +860,11 @@ mod tests {
         unsafe { core::slice::from_raw_parts_mut(user as *mut u8, UEFI_PAGE_SIZE) }.fill(0xC3);
 
         assert_eq!(
-            fixture.allocator.free_pages_checked(user, NonZeroUsize::new(1).unwrap(), AllocationType::User),
+            fixture.allocator.free_pages_checked(
+                patina::PageFrameNumber::from_base_address((user) as usize).expect("page-aligned test address"),
+                NonZeroUsize::new(1).unwrap(),
+                AllocationType::User
+            ),
             Ok(())
         );
 
@@ -927,32 +954,24 @@ mod tests {
     }
 
     #[test]
-    fn test_page_allocator_public_free_rejects_unaligned_addresses() {
-        let fixture = AllocatorFixture::new();
-        let unaligned = fixture.base + 1;
-
-        assert_eq!(
-            fixture.allocator.free_pages(unaligned, NonZeroUsize::MIN),
-            Err(AllocError::InvalidAlignment.into())
-        );
-        assert_eq!(
-            fixture.allocator.free_pages_checked(unaligned, NonZeroUsize::MIN, AllocationType::User),
-            Err(AllocError::InvalidAlignment.into())
-        );
-    }
-
-    #[test]
     fn test_page_allocator_public_free_reports_pages_that_are_not_allocated() {
         test_support::init_test_logger();
         let fixture = AllocatorFixture::new();
         let last_page = fixture.base + (TEST_REGION_PAGES - 1) as u64 * UEFI_PAGE_SIZE as u64;
 
         assert_eq!(
-            fixture.allocator.free_pages(last_page, NonZeroUsize::new(1).unwrap()),
+            fixture.allocator.free_pages(
+                patina::PageFrameNumber::from_base_address((last_page) as usize).expect("page-aligned test address"),
+                NonZeroUsize::new(1).unwrap()
+            ),
             Err(AllocError::NotAllocated.into())
         );
         assert_eq!(
-            fixture.allocator.free_pages_checked(last_page, NonZeroUsize::new(1).unwrap(), AllocationType::User),
+            fixture.allocator.free_pages_checked(
+                patina::PageFrameNumber::from_base_address((last_page) as usize).expect("page-aligned test address"),
+                NonZeroUsize::new(1).unwrap(),
+                AllocationType::User
+            ),
             Err(AllocError::NotAllocated.into())
         );
     }
@@ -1032,7 +1051,7 @@ mod tests {
         let free_before = fixture.allocator.free_page_count();
 
         let result = fixture.allocator.release_pages_with(
-            allocation,
+            patina::PageFrameNumber::from_base_address((allocation) as usize).expect("page-aligned test address"),
             NonZeroUsize::new(2).unwrap(),
             Some(AllocationType::User),
             |_, _| Err(AllocError::UnmapFailed.into()),
@@ -1055,7 +1074,12 @@ mod tests {
         // SAFETY: `memory` is page aligned, leaked for the rest of the process, and used by
         // nothing else.
         unsafe {
-            pool.init(memory.base(), NonZeroUsize::new(pool_pages).unwrap()).unwrap();
+            pool.init(
+                patina::PageFrameNumber::from_base_address((memory.base()) as usize)
+                    .expect("page-aligned test address"),
+                NonZeroUsize::new(pool_pages).unwrap(),
+            )
+            .unwrap();
         };
         let root = pool.allocate_page_internal(UEFI_PAGE_SIZE as u64, UEFI_PAGE_SIZE as u64, true).unwrap();
         // SAFETY: `root` is a page from the pool, which `init` zeroed, so the table is empty.
@@ -1100,7 +1124,10 @@ mod tests {
         unsafe { core::slice::from_raw_parts_mut(allocation as *mut u8, UEFI_PAGE_SIZE) }.fill(0x5A);
         install_page_table(1);
 
-        let result = fixture.allocator.free_pages(allocation, NonZeroUsize::new(1).unwrap());
+        let result = fixture.allocator.free_pages(
+            patina::PageFrameNumber::from_base_address((allocation) as usize).expect("page-aligned test address"),
+            NonZeroUsize::new(1).unwrap(),
+        );
         *crate::state::security_state().lock_page_table() = None;
 
         // The range stays allocated, and nothing was written to it.

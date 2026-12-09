@@ -39,26 +39,34 @@ where
 {
     fn map_memory_region(
         &mut self,
-        address: u64,
+        address: patina::PageFrameNumber,
         page_count: NonZeroUsize,
         attributes: MemoryAttributes,
     ) -> Result<(), PagingError> {
+        let address = address.as_base_address() as u64;
         let size = page_count.get().checked_mul(patina::UEFI_PAGE_SIZE).ok_or(PagingError::InvalidMemoryRange)? as u64;
         self.paging.map_memory_region(address, size, attributes).map_err(Into::into)
     }
 
     fn map_aliased_memory_region(
         &mut self,
-        virtual_address: u64,
-        physical_address: u64,
+        virtual_address: patina::PageFrameNumber,
+        physical_address: patina::PageFrameNumber,
         page_count: NonZeroUsize,
         attributes: MemoryAttributes,
     ) -> Result<(), PagingError> {
+        let virtual_address = virtual_address.as_base_address() as u64;
+        let physical_address = physical_address.as_base_address() as u64;
         let size = page_count.get().checked_mul(patina::UEFI_PAGE_SIZE).ok_or(PagingError::InvalidMemoryRange)? as u64;
         self.paging.map_aliased_memory_region(virtual_address, physical_address, size, attributes).map_err(Into::into)
     }
 
-    fn unmap_memory_region(&mut self, address: u64, page_count: NonZeroUsize) -> Result<(), PagingError> {
+    fn unmap_memory_region(
+        &mut self,
+        address: patina::PageFrameNumber,
+        page_count: NonZeroUsize,
+    ) -> Result<(), PagingError> {
+        let address = address.as_base_address() as u64;
         let size = page_count.get().checked_mul(patina::UEFI_PAGE_SIZE).ok_or(PagingError::InvalidMemoryRange)? as u64;
         self.paging.unmap_memory_region(address, size).map_err(Into::into)
     }
@@ -69,9 +77,10 @@ where
 
     fn query_memory_region(
         &self,
-        address: u64,
+        address: patina::PageFrameNumber,
         page_count: NonZeroUsize,
     ) -> Result<MemoryAttributes, (PagingError, Option<MemoryAttributes>)> {
+        let address = address.as_base_address() as u64;
         let size =
             page_count.get().checked_mul(patina::UEFI_PAGE_SIZE).ok_or((PagingError::InvalidMemoryRange, None))? as u64;
         // in AARCH64, the caching attributes are managed in the page table and so we will never return just caching
@@ -83,7 +92,8 @@ where
         CacheAttributeSource::PageTable
     }
 
-    fn dump_page_tables(&self, address: u64, page_count: NonZeroUsize) -> Result<(), PagingError> {
+    fn dump_page_tables(&self, address: patina::PageFrameNumber, page_count: NonZeroUsize) -> Result<(), PagingError> {
+        let address = address.as_base_address() as u64;
         let size = page_count.get().checked_mul(patina::UEFI_PAGE_SIZE).ok_or(PagingError::InvalidMemoryRange)? as u64;
         self.paging.dump_page_tables(address, size).map_err(Into::into)
     }

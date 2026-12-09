@@ -979,9 +979,13 @@ impl FixedSizeBlockAllocator {
                 gcd.memory_protection_policy
                     .apply_allocated_memory_protection_policy(descriptor.attributes, GcdMemoryType::SystemMemory)
             };
-            match crate::gcd::page_count_from_size((end - base) as usize)
-                .and_then(|page_count| gcd.set_memory_space_attributes(base, page_count, attributes))
-            {
+            match crate::gcd::page_count_from_size((end - base) as usize).and_then(|page_count| {
+                gcd.set_memory_space_attributes(
+                    patina::PageFrameNumber::from_base_address(base)?,
+                    page_count,
+                    attributes,
+                )
+            }) {
                 Ok(()) | Err(EfiError::NotReady) => base = end,
                 Err(err) => return Err((err, base)),
             }
@@ -1003,9 +1007,11 @@ impl FixedSizeBlockAllocator {
         &mut self,
         gcd: &SpinLockedGcd,
         handle: efi::Handle,
-        address: usize,
+        address: patina::PageFrameNumber,
         pages: NonZeroUsize,
     ) -> Result<(), EfiError> {
+        let address_pfn = address;
+        let address = address.as_base_address();
         if !address.is_multiple_of(self.page_allocation_granularity) {
             return Err(EfiError::InvalidParameter);
         }
@@ -1024,12 +1030,12 @@ impl FixedSizeBlockAllocator {
         }
 
         if self.in_reserved_range(address as efi::PhysicalAddress) {
-            gcd.free_memory_space_preserving_ownership(address, pages).map_err(|err| match err {
+            gcd.free_memory_space_preserving_ownership(address_pfn, pages).map_err(|err| match err {
                 EfiError::NotFound | EfiError::AccessDenied => err,
                 _ => EfiError::InvalidParameter,
             })?;
         } else {
-            gcd.free_memory_space(address, pages).map_err(|err| match err {
+            gcd.free_memory_space(address_pfn, pages).map_err(|err| match err {
                 EfiError::NotFound | EfiError::AccessDenied => err,
                 _ => EfiError::InvalidParameter,
             })?;
@@ -1085,7 +1091,7 @@ impl FixedSizeBlockAllocator {
             if addr >= reserved.start as usize {
                 return Ok(addr);
             }
-            let _ = gcd.free_memory_space(addr, page_count);
+            let _ = gcd.free_memory_space(patina::PageFrameNumber::from_base_address(addr)?, page_count);
         }
 
         gcd.allocate_memory_space(strategy, GcdMemoryType::SystemMemory, align_shift, page_count, handle, None)
@@ -1239,7 +1245,7 @@ impl SpinLockedFixedSizeBlockAllocator {
             // validate allocation strategy addresses for direct address allocation is properly aligned.
             // for BottomUp and TopDown strategies, the address parameter doesn't have to be page-aligned, but
             // the resulting allocation will be page-aligned.
-            if address % required_alignment != 0 {
+            if address.as_base_address() % required_alignment != 0 {
                 return Err(EfiError::InvalidParameter);
             }
         }
@@ -1273,7 +1279,9 @@ impl SpinLockedFixedSizeBlockAllocator {
     /// ## Safety
     /// Caller must ensure that the given address corresponds to a valid block of pages that was allocated with
     /// [`Self::allocate_pages`]
-    pub unsafe fn free_pages(&self, address: usize, pages: NonZeroUsize) -> Result<(), EfiError> {
+    pub unsafe fn free_pages(&self, address: patina::PageFrameNumber, pages: NonZeroUsize) -> Result<(), EfiError> {
+        let address_pfn = address;
+        let address = address.as_base_address();
         let mut allocator = self.inner.checked_lock()?;
         allocator.stats.page_free_calls += 1;
         let granularity = allocator.page_allocation_granularity;
@@ -1284,7 +1292,7 @@ impl SpinLockedFixedSizeBlockAllocator {
         allocator.free_pages_internal(
             self.gcd,
             self.handle,
-            address,
+            address_pfn,
             NonZeroUsize::new(required_pages).expect("rounding nonzero pages up preserves nonzero count"),
         )?;
 
@@ -1602,7 +1610,7 @@ impl SpinLockedFixedSizeBlockAllocator {
             allocator.free_pages_internal(
                 self.gcd,
                 self.handle,
-                base.get(),
+                patina::PageFrameNumber::from_base_address(base.get())?,
                 NonZeroUsize::new(pages).ok_or(EfiError::InvalidParameter)?,
             )?;
             allocator.notify_pages_freed(base.get() as efi::PhysicalAddress, pages);
@@ -1656,7 +1664,7 @@ impl PageAllocator for SpinLockedFixedSizeBlockAllocator {
     ///
     /// Caller must ensure that the given address corresponds to a valid block of pages that was allocated with
     /// [`Self::allocate_pages`].
-    unsafe fn free_pages(&self, address: usize, pages: NonZeroUsize) -> Result<(), EfiError> {
+    unsafe fn free_pages(&self, address: patina::PageFrameNumber, pages: NonZeroUsize) -> Result<(), EfiError> {
         // SAFETY: address/pages must refer to a valid allocation owned by this allocator
         // per the free_pages safety contract.
         unsafe { Self::free_pages(self, address, pages) }
@@ -1786,7 +1794,7 @@ mod tests {
                 .and_then(|page_count| {
                     gcd.init_memory_blocks(
                         GcdMemoryType::SystemMemory,
-                        base as usize,
+                        patina::PageFrameNumber::from_base_address(base as usize).expect("page-aligned test address"),
                         page_count,
                         efi::MEMORY_WB,
                         efi::MEMORY_WB,
@@ -2259,7 +2267,10 @@ mod tests {
 
                 // SAFETY: free_pages uses a valid test allocation pointer and page count.
                 unsafe {
-                    match fsb.free_pages(0, NonZeroUsize::new(pages).unwrap()) {
+                    match fsb.free_pages(
+                        patina::PageFrameNumber::from_base_address(0_usize).expect("page-aligned test address"),
+                        NonZeroUsize::new(pages).unwrap(),
+                    ) {
                         Err(EfiError::NotFound) => {}
                         _ => panic!("Expected NOT_FOUND"),
                     }
@@ -2267,7 +2278,12 @@ mod tests {
 
                 // SAFETY: allocation and page count come from allocate_pages in this test.
                 unsafe {
-                    fsb.free_pages(allocation.as_ptr() as usize, NonZeroUsize::new(pages).unwrap()).unwrap();
+                    fsb.free_pages(
+                        patina::PageFrameNumber::from_base_address(allocation.as_ptr() as usize)
+                            .expect("page-aligned test address"),
+                        NonZeroUsize::new(pages).unwrap(),
+                    )
+                    .unwrap();
                 };
             });
         });
@@ -2297,7 +2313,10 @@ mod tests {
 
                 let allocation = fsb
                     .allocate_pages(
-                        gcd::AllocateType::Address(target_address as usize),
+                        gcd::AllocateType::Address(
+                            patina::PageFrameNumber::from_base_address((target_address as usize) as usize)
+                                .expect("page-aligned test address"),
+                        ),
                         NonZeroUsize::new(pages).unwrap(),
                         UEFI_PAGE_SIZE,
                     )
@@ -2308,7 +2327,12 @@ mod tests {
 
                 // SAFETY: free_pages uses a valid test allocation pointer and page count.
                 unsafe {
-                    fsb.free_pages(allocation.as_ptr() as usize, NonZeroUsize::new(pages).unwrap()).unwrap();
+                    fsb.free_pages(
+                        patina::PageFrameNumber::from_base_address((allocation.as_ptr() as usize) as usize)
+                            .expect("page-aligned test address"),
+                        NonZeroUsize::new(pages).unwrap(),
+                    )
+                    .unwrap();
                 };
             });
         });
@@ -2347,7 +2371,12 @@ mod tests {
 
                 // SAFETY: free_pages uses a valid test allocation pointer and page count.
                 unsafe {
-                    fsb.free_pages(allocation.as_ptr() as usize, NonZeroUsize::new(pages).unwrap()).unwrap();
+                    fsb.free_pages(
+                        patina::PageFrameNumber::from_base_address(allocation.as_ptr() as usize)
+                            .expect("page-aligned test address"),
+                        NonZeroUsize::new(pages).unwrap(),
+                    )
+                    .unwrap();
                 };
             });
         });
@@ -2386,7 +2415,12 @@ mod tests {
 
                 // SAFETY: allocation and page count come from allocate_pages in this test.
                 unsafe {
-                    fsb.free_pages(allocation.as_ptr() as usize, NonZeroUsize::new(pages).unwrap()).unwrap();
+                    fsb.free_pages(
+                        patina::PageFrameNumber::from_base_address(allocation.as_ptr() as usize)
+                            .expect("page-aligned test address"),
+                        NonZeroUsize::new(pages).unwrap(),
+                    )
+                    .unwrap();
                 };
             });
         });
@@ -2409,8 +2443,13 @@ mod tests {
                 DEFAULT_PAGE_ALLOCATION_GRANULARITY,
                 DEFAULT_PAGE_ALLOCATION_GRANULARITY,
             );
-            match fsb.allocate_pages(AllocationStrategy::Address(0x1000), NonZeroUsize::new(5).unwrap(), UEFI_PAGE_SIZE)
-            {
+            match fsb.allocate_pages(
+                AllocationStrategy::Address(
+                    patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+                ),
+                NonZeroUsize::new(5).unwrap(),
+                UEFI_PAGE_SIZE,
+            ) {
                 Err(EfiError::InvalidParameter) => {}
                 _ => panic!("Expected INVALID_PARAMETER"),
             }
@@ -2423,18 +2462,13 @@ mod tests {
                 DEFAULT_PAGE_ALLOCATION_GRANULARITY,
             );
 
-            let allocation_strategy = AllocationStrategy::Address(0x1000);
+            let allocation_strategy = AllocationStrategy::Address(
+                patina::PageFrameNumber::from_base_address(0x1000_usize).expect("page-aligned test address"),
+            );
             match fsb.allocate_pages(allocation_strategy, NonZeroUsize::new(5).unwrap(), UEFI_PAGE_SIZE) {
                 Err(EfiError::NotFound) => {}
                 _ => panic!("Expected NOT_FOUND"),
             }
-            // Test invalid alignment
-            let allocation_strategy = AllocationStrategy::Address(0x1001);
-            match fsb.allocate_pages(allocation_strategy, NonZeroUsize::new(5).unwrap(), UEFI_PAGE_SIZE) {
-                Err(EfiError::InvalidParameter) => {}
-                _ => panic!("Expected INVALID_PARAMETER"),
-            }
-
             for alignment in [0, UEFI_PAGE_SIZE / 2, UEFI_PAGE_SIZE * 3] {
                 assert_eq!(
                     fsb.allocate_pages(DEFAULT_ALLOCATION_STRATEGY, NonZeroUsize::MIN, alignment),
@@ -2595,7 +2629,12 @@ mod tests {
 
             // SAFETY: free_pages uses a valid test allocation pointer and page count.
             unsafe {
-                fsb.free_pages(ptr.cast::<u8>() as usize, NonZeroUsize::new(0x4).unwrap()).unwrap();
+                fsb.free_pages(
+                    patina::PageFrameNumber::from_base_address(ptr.cast::<u8>() as usize)
+                        .expect("page-aligned test address"),
+                    NonZeroUsize::new(0x4).unwrap(),
+                )
+                .unwrap();
             }
 
             //after this free, the basic memory map of the FSB should look like:
@@ -2660,11 +2699,21 @@ mod tests {
 
             // SAFETY: free_pages uses a valid test allocation pointer and page count.
             unsafe {
-                fsb.free_pages(ptr1.cast::<u8>() as usize, NonZeroUsize::new(0x4).unwrap()).unwrap();
+                fsb.free_pages(
+                    patina::PageFrameNumber::from_base_address(ptr1.cast::<u8>() as usize)
+                        .expect("page-aligned test address"),
+                    NonZeroUsize::new(0x4).unwrap(),
+                )
+                .unwrap();
             }
             // SAFETY: free_pages uses a valid test allocation pointer and page count.
             unsafe {
-                fsb.free_pages(ptr.cast::<u8>() as usize, NonZeroUsize::new(0x104).unwrap()).unwrap();
+                fsb.free_pages(
+                    patina::PageFrameNumber::from_base_address(ptr.cast::<u8>() as usize)
+                        .expect("page-aligned test address"),
+                    NonZeroUsize::new(0x104).unwrap(),
+                )
+                .unwrap();
             }
 
             //after this free, the basic memory map of the FSB should look like:
@@ -2897,7 +2946,13 @@ mod tests {
                 );
                 // SAFETY: the live page allocation was returned by this allocator for one page.
                 unsafe {
-                    LOCK_CHECK_FSB.free_pages(allocation.addr().get(), NonZeroUsize::MIN).unwrap();
+                    LOCK_CHECK_FSB
+                        .free_pages(
+                            patina::PageFrameNumber::from_base_address(allocation.addr().get())
+                                .expect("page-aligned test address"),
+                            NonZeroUsize::MIN,
+                        )
+                        .unwrap();
                 };
                 assert_fsb_guard_observations(GCD_FREE);
                 assert_eq!(LOCK_CHECK_FSB.stats().expect("test stats available").claimed_pages, 0);
@@ -3012,7 +3067,12 @@ mod tests {
                 assert_eq!(observation.stats.unwrap().page_allocation_calls, 1);
                 // SAFETY: the live page allocation was returned by fsb for one page.
                 unsafe {
-                    fsb.free_pages(allocation.addr().get(), NonZeroUsize::MIN).unwrap();
+                    fsb.free_pages(
+                        patina::PageFrameNumber::from_base_address(allocation.addr().get())
+                            .expect("page-aligned test address"),
+                        NonZeroUsize::MIN,
+                    )
+                    .unwrap();
                 };
                 assert_final_state(&observation, 6);
                 assert_eq!(observation.stats.unwrap().page_free_calls, 1);
@@ -3310,7 +3370,11 @@ mod tests {
             let page = fsb.allocate_pages(DEFAULT_ALLOCATION_STRATEGY, NonZeroUsize::MIN, UEFI_PAGE_SIZE).unwrap();
             // SAFETY: page is a live one-page allocation returned by fsb.
             unsafe {
-                fsb.free_pages(page.addr().get(), NonZeroUsize::MIN).unwrap();
+                fsb.free_pages(
+                    patina::PageFrameNumber::from_base_address(page.addr().get()).expect("page-aligned test address"),
+                    NonZeroUsize::MIN,
+                )
+                .unwrap();
             };
 
             for allocation in allocations.iter().skip(1).step_by(2) {
@@ -3378,11 +3442,19 @@ mod tests {
             let second_page = first_page + UEFI_PAGE_SIZE;
 
             assert_eq!(
-                GCD.set_memory_space_attributes(first_page, 1, efi::MEMORY_WB | efi::MEMORY_XP),
+                GCD.set_memory_space_attributes(
+                    patina::PageFrameNumber::from_base_address(first_page).expect("page-aligned test address"),
+                    1,
+                    efi::MEMORY_WB | efi::MEMORY_XP
+                ),
                 Err(EfiError::NotReady)
             );
             assert_eq!(
-                GCD.set_memory_space_attributes(second_page, 1, efi::MEMORY_WB | efi::MEMORY_RO),
+                GCD.set_memory_space_attributes(
+                    patina::PageFrameNumber::from_base_address(second_page).expect("page-aligned test address"),
+                    1,
+                    efi::MEMORY_WB | efi::MEMORY_RO
+                ),
                 Err(EfiError::NotReady)
             );
 
@@ -3414,7 +3486,9 @@ mod tests {
             crate::gcd::nonzero_page_count_from_size(uefi_pages_to_size!(pages))
                 .and_then(|page_count| {
                     GCD.allocate_memory_space(
-                        AllocationStrategy::Address(allocation),
+                        AllocationStrategy::Address(
+                            patina::PageFrameNumber::from_base_address(allocation).expect("page-aligned test address"),
+                        ),
                         GcdMemoryType::SystemMemory,
                         UEFI_PAGE_SHIFT,
                         page_count,

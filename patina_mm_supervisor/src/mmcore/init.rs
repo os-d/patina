@@ -214,7 +214,8 @@ impl<P: PlatformInfo> MmSupervisorCore<P> {
         // page-aligned region of `DEFAULT_PAGING_POOL_PAGES` pages in SMRAM owned exclusively by
         // the paging allocator.
         unsafe {
-            paging_allocator.init(paging_pool_base, paging_pool_pages)?;
+            paging_allocator
+                .init(patina::PageFrameNumber::from_base_address((paging_pool_base) as usize)?, paging_pool_pages)?;
         }
 
         // `paging_allocator.init` accepted these pages, so the range is valid.
@@ -331,7 +332,7 @@ impl<P: PlatformInfo> MmSupervisorCore<P> {
         security_state()
             .page_allocator()
             .free_pages_checked(
-                init_module.base(),
+                init_module.base_page_frame().expect("validated init module has a page-aligned base"),
                 NonZeroUsize::new(init_module.size() as usize / UEFI_PAGE_SIZE)
                     .expect("validated init module has pages"),
                 AllocationType::Supervisor,
@@ -440,7 +441,11 @@ impl<P: PlatformInfo> MmSupervisorCore<P> {
         if let Ok(whole_pages) = hob_range.align_inward(UEFI_PAGE_SIZE as u64) {
             let base = whole_pages.base();
             let pages = NonZeroUsize::new(whole_pages.pages() as usize).expect("whole-page range is nonempty");
-            match security_state().page_allocator().free_pages_checked(base, pages, AllocationType::Supervisor) {
+            match security_state().page_allocator().free_pages_checked(
+                patina::PageFrameNumber::from_base_address((base) as usize)?,
+                pages,
+                AllocationType::Supervisor,
+            ) {
                 Ok(()) => log::info!("Reclaimed {pages} page(s) of the producer's HOB list at {whole_pages}"),
                 // Best effort, but a failure means the descriptors got the range wrong.
                 Err(err) => log::error!("Failed to reclaim the producer's HOB list at {whole_pages}: {err:?}"),
@@ -948,7 +953,11 @@ mod tests {
         // SAFETY: `existing_pool` is page-aligned, exclusively owned, and remains alive.
         unsafe {
             paging_allocator
-                .init(existing_pool.base(), NonZeroUsize::new(memory::DEFAULT_PAGING_POOL_PAGES).unwrap())
+                .init(
+                    patina::PageFrameNumber::from_base_address((existing_pool.base()) as usize)
+                        .expect("page-aligned test address"),
+                    NonZeroUsize::new(memory::DEFAULT_PAGING_POOL_PAGES).unwrap(),
+                )
                 .expect("pre-initialize paging allocator");
         }
 
@@ -1030,7 +1039,8 @@ mod tests {
         assert_eq!(security_state().page_allocator().get_allocation_type(copy), Some(AllocationType::Supervisor));
         assert_eq!(
             security_state().page_allocator().free_pages_checked(
-                copy + UEFI_PAGE_SIZE as u64,
+                patina::PageFrameNumber::from_base_address((copy + UEFI_PAGE_SIZE as u64) as usize)
+                    .expect("page-aligned test address"),
                 NonZeroUsize::new(1).unwrap(),
                 AllocationType::User
             ),
@@ -1522,7 +1532,12 @@ mod tests {
         let base = mapped.init_module.alloc_descriptor.memory_base_address;
         let size = mapped.init_module.alloc_descriptor.memory_length;
         let allocator = security_state().page_allocator();
-        allocator.free_pages(base, NonZeroUsize::new(3).unwrap()).unwrap();
+        allocator
+            .free_pages(
+                patina::PageFrameNumber::from_base_address((base) as usize).expect("page-aligned test address"),
+                NonZeroUsize::new(3).unwrap(),
+            )
+            .unwrap();
         assert_eq!(
             allocator
                 .allocate_pages_with_type(NonZeroUsize::new(3).expect("nonzero page count"), AllocationType::User)
